@@ -8,9 +8,8 @@ import {
 
 export const CARRIER_ORDER: CarrierId[] = [
   'hamrah_aval',
-  'samantel',
+  'samantel_rightel',
   'irancell',
-  'rightel',
   'other',
 ];
 
@@ -92,17 +91,19 @@ export const CARRIER_PRESETS: Record<CarrierId, CarrierProfilePreset> = {
       },
     ],
   },
-  samantel: {
-    id: 'samantel',
-    nameFa: 'سامانتل',
-    nameEn: 'SamanTel',
-    shortLabel: 'سامانتل',
-    asns: ['209596'],
+  samantel_rightel: {
+    id: 'samantel_rightel',
+    nameFa: 'سامانتل / رایتل',
+    nameEn: 'SamanTel / Rightel',
+    shortLabel: 'سامانتل / رایتل',
+    asns: ['209596', '57218', '62140'],
     priorityProtocols: [
       { protocol: 'wireguard', port: 443 },
       { protocol: 'wireguard', port: 123 },
       { protocol: 'stealth', port: 443 },
       { protocol: 'wstunnel', port: 443 },
+      { protocol: 'tcp', port: 443 },
+      { protocol: 'ikev2', port: 500 },
       { protocol: 'udp', port: 443 },
     ],
     candidateCities: [
@@ -117,21 +118,22 @@ export const CARRIER_PRESETS: Record<CarrierId, CarrierProfilePreset> = {
       'Los Angeles',
       'Tokyo',
       'Zurich',
+      'Vienna',
       'Paris',
       'Bucharest',
     ],
     guiTips: [
       {
-        id: 'samantel_amnezia',
+        id: 'sr_amnezia',
         category: 'tunnel',
         badgeFa: 'عبور تونل (AmneziaWG)',
         titleFa: 'فعال‌سازی Protocol Tweaks برای تونل',
         descriptionFa:
-          'در Preferences → Connection → Anti-Censorship Settings گزینه Protocol Tweaks و پروفایل AmneziaWG را روشن کنید تا تونل WireGuard در رومینگ و شبکه سامانتل پایدار بماند.',
+          'در Preferences → Connection → Anti-Censorship Settings گزینه Protocol Tweaks و پروفایل AmneziaWG را روشن کنید تا تونل WireGuard در شبکه سامانتل، رایتل و رومینگ ملی پایدار بماند.',
         pathHint: 'Preferences → Connection → Anti-Censorship Settings → AmneziaWG',
       },
       {
-        id: 'samantel_circumvent',
+        id: 'sr_circumvent',
         category: 'app',
         badgeFa: 'دسترسی اپ (جدا از تونل)',
         titleFa: 'روشن کردن Circumvent Censorship',
@@ -140,13 +142,22 @@ export const CARRIER_PRESETS: Record<CarrierId, CarrierProfilePreset> = {
         pathHint: 'Preferences → Connection → Circumvent Censorship = ON',
       },
       {
-        id: 'samantel_mtu',
+        id: 'sr_mtu',
         category: 'network',
         badgeFa: 'تنظیم MTU',
         titleFa: 'تنظیم Packet Size / MTU روی Auto',
         descriptionFa:
-          'اندازه بسته (Packet Size / MTU) را روی Auto قرار دهید تا با تغییرات رومینگ ملی سامانتل سازگار باشد.',
+          'اندازه بسته (Packet Size / MTU) را روی Auto قرار دهید تا با تغییرات رومینگ ملی سامانتل و رایتل سازگار باشد.',
         pathHint: 'Preferences → Connection → Packet Size = Auto',
+      },
+      {
+        id: 'sr_fallback',
+        category: 'network',
+        badgeFa: 'جایگزین ضد‌محدودیت',
+        titleFa: 'اولویت Stealth و WStunnel در صورت اختلال UDP',
+        descriptionFa:
+          'در ساعات شلوغی یا محدودیت UDP روی رایتل و سامانتل، پروتکل‌های Stealth:443 و WStunnel:443 پایداری بالاتری دارند.',
+        pathHint: 'Stealth:443 / WStunnel:443',
       },
     ],
   },
@@ -205,62 +216,6 @@ export const CARRIER_PRESETS: Record<CarrierId, CarrierProfilePreset> = {
         descriptionFa:
           'اگر در شبکه 4G/5G ایرانسل با باز نشدن صفحات یا پکت‌لاس مواجه شدید، Packet Size / MTU را به صورت دستی روی 1280 بگذارید.',
         pathHint: 'Preferences → Connection → Packet Size = Manual (1280)',
-      },
-    ],
-  },
-  rightel: {
-    id: 'rightel',
-    nameFa: 'رایتل',
-    nameEn: 'Rightel',
-    shortLabel: 'رایتل',
-    asns: ['57218', '62140'],
-    priorityProtocols: [
-      { protocol: 'wireguard', port: 443 },
-      { protocol: 'stealth', port: 443 },
-      { protocol: 'wstunnel', port: 443 },
-      { protocol: 'tcp', port: 443 },
-      { protocol: 'ikev2', port: 500 },
-    ],
-    candidateCities: [
-      'Frankfurt',
-      'Berlin',
-      'Amsterdam',
-      'London',
-      'New York',
-      'Washington DC',
-      'Los Angeles',
-      'Tokyo',
-      'Zurich',
-      'Vienna',
-      'Bucharest',
-    ],
-    guiTips: [
-      {
-        id: 'rightel_amnezia',
-        category: 'tunnel',
-        badgeFa: 'عبور تونل (AmneziaWG)',
-        titleFa: 'فعال‌سازی Protocol Tweaks (AmneziaWG) برای تونل',
-        descriptionFa:
-          'در بخش Preferences → Connection → Anti-Censorship Settings قابلیت Protocol Tweaks و پروفایل AmneziaWG را فعال کنید تا ترافیک تونل از اختلالات UDP عبور کند.',
-        pathHint: 'Preferences → Connection → Anti-Censorship Settings → AmneziaWG',
-      },
-      {
-        id: 'rightel_circumvent',
-        category: 'app',
-        badgeFa: 'دسترسی اپ (جدا از تونل)',
-        titleFa: 'روشن کردن Circumvent Censorship',
-        descriptionFa:
-          'برای دسترسی خود اپلیکیشن Windscribe و به‌روزرسانی لیست سرورها، Circumvent Censorship = ON را فعال نگه دارید.',
-        pathHint: 'Preferences → Connection → Circumvent Censorship = ON',
-      },
-      {
-        id: 'rightel_fallback',
-        category: 'network',
-        badgeFa: 'جایگزین ضد‌محدودیت',
-        titleFa: 'اولویت Stealth و WStunnel در صورت اختلال UDP',
-        descriptionFa:
-          'در ساعات شلوغی یا محدودیت UDP روی رایتل، پروتکل‌های Stealth:443 و WStunnel:443 پایداری بالاتری دارند.',
-        pathHint: 'Stealth:443 / WStunnel:443',
       },
     ],
   },
@@ -330,17 +285,13 @@ export function createDefaultCarrierProfiles(): Record<CarrierId, CarrierCustomP
       priorityProtocols: CARRIER_PRESETS.hamrah_aval.priorityProtocols.map((p) => ({ ...p })),
       candidateCities: [...CARRIER_PRESETS.hamrah_aval.candidateCities],
     },
-    samantel: {
-      priorityProtocols: CARRIER_PRESETS.samantel.priorityProtocols.map((p) => ({ ...p })),
-      candidateCities: [...CARRIER_PRESETS.samantel.candidateCities],
+    samantel_rightel: {
+      priorityProtocols: CARRIER_PRESETS.samantel_rightel.priorityProtocols.map((p) => ({ ...p })),
+      candidateCities: [...CARRIER_PRESETS.samantel_rightel.candidateCities],
     },
     irancell: {
       priorityProtocols: CARRIER_PRESETS.irancell.priorityProtocols.map((p) => ({ ...p })),
       candidateCities: [...CARRIER_PRESETS.irancell.candidateCities],
-    },
-    rightel: {
-      priorityProtocols: CARRIER_PRESETS.rightel.priorityProtocols.map((p) => ({ ...p })),
-      candidateCities: [...CARRIER_PRESETS.rightel.candidateCities],
     },
     other: {
       priorityProtocols: CARRIER_PRESETS.other.priorityProtocols.map((p) => ({ ...p })),

@@ -1,4 +1,4 @@
-export type CarrierId = 'hamrah_aval' | 'samantel' | 'irancell' | 'rightel' | 'other';
+export type CarrierId = 'hamrah_aval' | 'samantel_rightel' | 'irancell' | 'other';
 
 export type CountryFilterId = 'all' | 'top5' | 'us' | 'de' | 'nl' | 'jp' | 'uk' | 'other';
 

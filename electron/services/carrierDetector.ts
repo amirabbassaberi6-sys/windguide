@@ -223,11 +223,11 @@ export function classifyIranianCarrier(asn: string, isp: string, org: string): C
   const asnDigits = extractAsnDigits(asn);
 
   // 1. Authoritative ASN match ALWAYS takes precedence over free-text ISP/inetnum names
-  // (e.g., SamanTel AS209596 announces legacy prefixes whose old WHOIS description says Rightel)
   if (asnDigits === '197207') return 'hamrah_aval';
   if (asnDigits === '44244') return 'irancell';
-  if (asnDigits === '57218' || asnDigits === '62140') return 'rightel';
-  if (asnDigits === '209596') return 'samantel';
+  if (asnDigits === '209596' || asnDigits === '57218' || asnDigits === '62140') {
+    return 'samantel_rightel';
+  }
 
   // 2. Fallback text matching (used for hardware SIM PLMN names or when ASN is unavailable)
   const combined = `${isp} ${org} ${asn}`;
@@ -246,14 +246,9 @@ export function classifyIranianCarrier(asn: string, isp: string, org: string): C
     return 'irancell';
   }
 
-  // سامانتل (SamanTel / Kish Cell Pars Co.)
-  if (/saman\s*tel|kish\s*cell(\s*pars)?|kishcell/i.test(combined)) {
-    return 'samantel';
-  }
-
-  // رایتل (Rightel / Tamin Telecom / PLMN IR-20)
-  if (/rightel|tamin\s*telecom|\bir-?20\b/i.test(combined)) {
-    return 'rightel';
+  // سامانتل / رایتل (SamanTel / Kish Cell Pars Co. / Rightel / Tamin Telecom / PLMN IR-20)
+  if (/saman\s*tel|kish\s*cell(\s*pars)?|kishcell|rightel|tamin\s*telecom|\bir-?20\b/i.test(combined)) {
+    return 'samantel_rightel';
   }
 
   return 'other';

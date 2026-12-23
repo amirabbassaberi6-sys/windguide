@@ -508,7 +508,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           <div className="pt-3 border-t border-slate-200/80 dark:border-[#1F2937]">
             <div className="flex items-center justify-between mb-2">
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                تغییر سریع اپراتور (مناسب رومینگ ملی سامانتل):
+                تغییر سریع اپراتور (سامانتل و رایتل ادغام شده‌اند):
               </span>
               {carrier.isManualOverride && (
                 <button

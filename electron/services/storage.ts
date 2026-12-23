@@ -13,7 +13,77 @@ import {
   WindscribeProtocol,
 } from '../../shared/types';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+
+export function normalizeCarrierId(raw: unknown): CarrierId | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (clean === 'samantel' || clean === 'rightel' || clean === 'samantel_rightel') {
+    return 'samantel_rightel';
+  }
+  if (clean === 'hamrah_aval' || clean === 'irancell' || clean === 'other') {
+    return clean;
+  }
+  return null;
+}
+
+function mergeHistoryRecords(
+  existing: ServerHistoryRecord,
+  incoming: ServerHistoryRecord
+): ServerHistoryRecord {
+  const existingMs = Date.parse(existing.lastTestedAt) || 0;
+  const incomingMs = Date.parse(incoming.lastTestedAt) || 0;
+  const newer = incomingMs >= existingMs ? incoming : existing;
+  const older = newer === incoming ? existing : incoming;
+
+  const existingSuccMs = existing.lastSuccessAt ? Date.parse(existing.lastSuccessAt) || 0 : 0;
+  const incomingSuccMs = incoming.lastSuccessAt ? Date.parse(incoming.lastSuccessAt) || 0 : 0;
+  const lastSuccessAt =
+    incomingSuccMs >= existingSuccMs ? incoming.lastSuccessAt : existing.lastSuccessAt;
+
+  const mergedIps: string[] = [];
+  for (const ip of [
+    newer.assignedIp,
+    ...(newer.seenIps ?? []),
+    older.assignedIp,
+    ...(older.seenIps ?? []),
+  ]) {
+    const clean = (ip ?? '').trim();
+    if (clean && !mergedIps.includes(clean)) {
+      mergedIps.push(clean);
+    }
+  }
+
+  let avgLatencyMs: number | null = newer.avgLatencyMs ?? older.avgLatencyMs;
+  if (existing.avgLatencyMs !== null && incoming.avgLatencyMs !== null) {
+    const wA = Math.max(1, existing.successCount);
+    const wB = Math.max(1, incoming.successCount);
+    avgLatencyMs = Math.round((existing.avgLatencyMs * wA + incoming.avgLatencyMs * wB) / (wA + wB));
+  }
+
+  let connectTimeMs: number | null = newer.connectTimeMs ?? older.connectTimeMs;
+  if (existing.connectTimeMs !== null && incoming.connectTimeMs !== null) {
+    const wA = Math.max(1, existing.successCount);
+    const wB = Math.max(1, incoming.successCount);
+    connectTimeMs = Math.round((existing.connectTimeMs * wA + incoming.connectTimeMs * wB) / (wA + wB));
+  }
+
+  return {
+    ...newer,
+    nickname: newer.nickname || older.nickname,
+    assignedIp: newer.assignedIp || older.assignedIp,
+    seenIps: mergedIps.slice(0, 25),
+    avgLatencyMs,
+    connectTimeMs,
+    successCount: existing.successCount + incoming.successCount,
+    failCount: existing.failCount + incoming.failCount,
+    thumbsUpCount: existing.thumbsUpCount + incoming.thumbsUpCount,
+    thumbsDownCount: existing.thumbsDownCount + incoming.thumbsDownCount,
+    lastSuccessAt,
+    lastTestedAt: newer.lastTestedAt,
+    isFavoriteIp: Boolean(existing.isFavoriteIp || incoming.isFavoriteIp),
+  };
+}
 
 function createInitialState(): PersistedState {
   return {
@@ -33,15 +103,50 @@ function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSe
   const defaultProfiles = createDefaultCarrierProfiles();
   const mergedProfiles = { ...defaultProfiles };
   if (raw.carrierProfiles && typeof raw.carrierProfiles === 'object') {
+    const rawProfilesMap = raw.carrierProfiles as Record<
+      string,
+      { priorityProtocols?: AppSettings['carrierProfiles']['other']['priorityProtocols']; candidateCities?: string[] } | undefined
+    >;
+
     (Object.keys(defaultProfiles) as CarrierId[]).forEach((cid) => {
-      const incoming = raw.carrierProfiles?.[cid];
+      let incoming = rawProfilesMap[cid];
+      // Migrate legacy samantel/rightel profiles into samantel_rightel on upgrade
+      if (!incoming && cid === 'samantel_rightel') {
+        const legacyS = rawProfilesMap.samantel;
+        const legacyR = rawProfilesMap.rightel;
+        if (legacyS || legacyR) {
+          const combinedCities: string[] = [];
+          const seenCity = new Set<string>();
+          for (const c of [...(legacyS?.candidateCities ?? []), ...(legacyR?.candidateCities ?? [])]) {
+            const lower = c.toLowerCase();
+            if (!seenCity.has(lower)) {
+              seenCity.add(lower);
+              combinedCities.push(c);
+            }
+          }
+          const combinedProtos: AppSettings['carrierProfiles']['other']['priorityProtocols'] = [];
+          const seenProto = new Set<string>();
+          for (const p of [...(legacyS?.priorityProtocols ?? []), ...(legacyR?.priorityProtocols ?? [])]) {
+            const k = `${p.protocol}:${p.port}`;
+            if (!seenProto.has(k)) {
+              seenProto.add(k);
+              combinedProtos.push(p);
+            }
+          }
+          incoming = {
+            candidateCities: combinedCities,
+            priorityProtocols: combinedProtos,
+          };
+        }
+      }
+
       if (incoming) {
         let cities =
           Array.isArray(incoming.candidateCities) && incoming.candidateCities.length > 0
             ? [...incoming.candidateCities]
             : [...defaultProfiles[cid].candidateCities];
 
-        // On upgrade from v1 -> v2, append newly introduced priority cities (US/DE/NL/JP/UK) cleanly
+        // On upgrade from v1 -> v2+, append newly introduced priority cities (US/DE/NL/JP/UK) cleanly
         if (migrateFromV1) {
           const existingLower = new Set(cities.map((c) => c.toLowerCase()));
           for (const defCity of defaultProfiles[cid].candidateCities) {
@@ -61,6 +166,21 @@ function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSe
         };
       }
     });
+  }
+
+  const checkedGuiTips: Record<string, boolean> = {};
+  if (raw.checkedGuiTips && typeof raw.checkedGuiTips === 'object') {
+    for (const [k, v] of Object.entries(raw.checkedGuiTips)) {
+      if (!v) continue;
+      if (k.startsWith('samantel:') || k.startsWith('rightel:')) {
+        if (k.includes('amnezia')) checkedGuiTips['samantel_rightel:sr_amnezia'] = true;
+        else if (k.includes('circumvent')) checkedGuiTips['samantel_rightel:sr_circumvent'] = true;
+        else if (k.includes('mtu')) checkedGuiTips['samantel_rightel:sr_mtu'] = true;
+        else if (k.includes('fallback')) checkedGuiTips['samantel_rightel:sr_fallback'] = true;
+      } else {
+        checkedGuiTips[k] = true;
+      }
+    }
   }
 
   return {
@@ -83,8 +203,7 @@ function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSe
         ? raw.deepScanCount
         : defaults.deepScanCount,
     carrierProfiles: mergedProfiles,
-    checkedGuiTips:
-      raw.checkedGuiTips && typeof raw.checkedGuiTips === 'object' ? { ...raw.checkedGuiTips } : {},
+    checkedGuiTips,
     autoCheckUpdates:
       typeof raw.autoCheckUpdates === 'boolean' ? raw.autoCheckUpdates : defaults.autoCheckUpdates,
     updateRepo:
@@ -94,13 +213,6 @@ function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSe
   };
 }
 
-const VALID_CARRIERS = new Set<CarrierId>([
-  'hamrah_aval',
-  'samantel',
-  'irancell',
-  'rightel',
-  'other',
-]);
 const VALID_PROTOCOLS = new Set<WindscribeProtocol>([
   'wireguard',
   'ikev2',
@@ -121,9 +233,9 @@ function toNullablePositiveInt(val: unknown): number | null {
 function sanitizeHistoryRecord(raw: unknown): ServerHistoryRecord | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Partial<ServerHistoryRecord>;
+  const carrierId = normalizeCarrierId(r.carrierId);
   if (
-    typeof r.carrierId !== 'string' ||
-    !VALID_CARRIERS.has(r.carrierId as CarrierId) ||
+    !carrierId ||
     typeof r.city !== 'string' ||
     !r.city.trim() ||
     typeof r.protocol !== 'string' ||
@@ -136,7 +248,6 @@ function sanitizeHistoryRecord(raw: unknown): ServerHistoryRecord | null {
     return null;
   }
 
-  const carrierId = r.carrierId as CarrierId;
   const protocol = r.protocol as WindscribeProtocol;
   const city = r.city.trim();
   const id = buildRecordId(carrierId, city, protocol, r.port);
@@ -232,21 +343,38 @@ export class AtomicJsonStorage {
     try {
       const rawText = await fs.readFile(this.filePath, 'utf-8');
       const parsed = JSON.parse(rawText) as Partial<PersistedState>;
-      const isV1Upgrade = (parsed.schemaVersion ?? 1) < SCHEMA_VERSION;
+      const fromVersion = parsed.schemaVersion ?? 1;
+      const isV1Upgrade = fromVersion < 2;
+      const needsPersist = fromVersion < SCHEMA_VERSION;
 
-      const hydratedHistory: ServerHistoryRecord[] = [];
+      const byId = new Map<string, ServerHistoryRecord>();
       if (Array.isArray(parsed.history)) {
         for (const rec of parsed.history) {
           const clean = sanitizeHistoryRecord(rec);
-          if (clean) hydratedHistory.push(clean);
+          if (!clean) continue;
+          const prev = byId.get(clean.id);
+          byId.set(clean.id, prev ? mergeHistoryRecords(prev, clean) : clean);
         }
       }
+      const hydratedHistory = Array.from(byId.values());
 
-      const rawOverride = parsed.manualCarrierOverride;
-      const manualCarrierOverride: CarrierId | null =
-        typeof rawOverride === 'string' && VALID_CARRIERS.has(rawOverride as CarrierId)
-          ? (rawOverride as CarrierId)
-          : null;
+      const manualCarrierOverride = normalizeCarrierId(parsed.manualCarrierOverride);
+
+      let lastDetectedCarrier: CarrierDetectionResult | null = null;
+      if (parsed.lastDetectedCarrier && typeof parsed.lastDetectedCarrier === 'object') {
+        const rawLast = parsed.lastDetectedCarrier;
+        const normCarrier = normalizeCarrierId(rawLast.carrierId) ?? 'other';
+        const normAuto = normalizeCarrierId(rawLast.autoDetectedCarrierId) ?? 'other';
+        lastDetectedCarrier = {
+          ...rawLast,
+          carrierId: normCarrier,
+          autoDetectedCarrierId: normAuto,
+          carrierNameFa:
+            normCarrier === 'samantel_rightel'
+              ? 'سامانتل / رایتل'
+              : rawLast.carrierNameFa,
+        };
+      }
 
       this.state = {
         schemaVersion: SCHEMA_VERSION,
@@ -255,13 +383,13 @@ export class AtomicJsonStorage {
         proLockedCities: Array.isArray(parsed.proLockedCities)
           ? Array.from(new Set(parsed.proLockedCities.filter((x): x is string => typeof x === 'string')))
           : [],
-        lastDetectedCarrier: parsed.lastDetectedCarrier ?? null,
+        lastDetectedCarrier,
         manualCarrierOverride,
         encryptedGithubToken:
           typeof parsed.encryptedGithubToken === 'string' ? parsed.encryptedGithubToken : undefined,
       };
 
-      if (isV1Upgrade) {
+      if (needsPersist) {
         await this.persist();
       }
     } catch (err) {
@@ -581,7 +709,8 @@ export class AtomicJsonStorage {
     for (const incoming of parsed.history) {
       const clean = sanitizeHistoryRecord(incoming);
       if (clean) {
-        byId.set(clean.id, clean);
+        const prev = byId.get(clean.id);
+        byId.set(clean.id, prev ? mergeHistoryRecords(prev, clean) : clean);
       }
     }
 
