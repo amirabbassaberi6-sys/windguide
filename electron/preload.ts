@@ -45,6 +45,8 @@ const windGuideApi: WindGuideApi = {
   startBenchmark: (mode: BenchmarkMode, countryScope?: CountryFilterId) =>
     ipcRenderer.invoke('benchmark:start', { mode, countryScope: countryScope ?? 'all' }),
   cancelBenchmark: () => ipcRenderer.invoke('benchmark:cancel'),
+  respondBenchmark: (action: 'continue' | 'stop') =>
+    ipcRenderer.invoke('benchmark:respond', action),
   submitFeedback: (payload) => ipcRenderer.invoke('history:feedback', payload),
   getRecommendation: (carrierId?: CarrierId) =>
     ipcRenderer.invoke('recommendation:get', carrierId),

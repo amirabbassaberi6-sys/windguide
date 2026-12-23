@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
+  CheckCircle2,
   Globe,
   LayoutDashboard,
   Loader2,
+  Play,
   Settings,
   Terminal,
 } from 'lucide-react';
-import { createDefaultSettings } from '@shared/presets';
+import { createDefaultSettings, formatProtocolLabel } from '@shared/presets';
 import { getBestRecommendationForCarrier } from '@shared/scoring';
+import { getCountryLabelFa } from '@shared/serverCatalog';
 import {
   AppSettings,
   BenchmarkMode,
@@ -84,7 +87,7 @@ const INITIAL_LOCATIONS: LocationsResult = {
 
 const INITIAL_UPDATER: UpdaterStatus = {
   phase: 'idle',
-  currentVersion: '1.2.5',
+  currentVersion: '1.2.6',
   installMode: 'setup',
   repo: 'amirabbassaberi6-sys/windguide',
   hasSavedToken: false,
@@ -362,10 +365,17 @@ export default function App() {
         const finalProgress = await window.windGuide.startBenchmark(mode, countryScope);
         setBenchmark(finalProgress);
         if (finalProgress.winner) {
-          pushToast(
-            'success',
-            `بهترین سرور یافت شد: ${finalProgress.winner.city} (${finalProgress.winner.avgLatencyMs}ms)`
-          );
+          if (finalProgress.stoppedByUserChoice) {
+            pushToast(
+              'success',
+              `اسکن متوقف شد — متصل به ${finalProgress.winner.city} باقی ماندید (${finalProgress.winner.avgLatencyMs}ms)`
+            );
+          } else {
+            pushToast(
+              'success',
+              `بهترین سرور یافت شد: ${finalProgress.winner.city} (${finalProgress.winner.avgLatencyMs}ms)`
+            );
+          }
         }
       } catch (err) {
         pushToast('error', `خطا در اجرای اسکن هوشمند: ${(err as Error).message}`);
@@ -382,6 +392,18 @@ export default function App() {
       // ignore cancel race
     }
   }, []);
+
+  const handleRespondBenchmark = useCallback(
+    async (action: 'continue' | 'stop') => {
+      if (!window.windGuide) return;
+      try {
+        await window.windGuide.respondBenchmark(action);
+      } catch (err) {
+        pushToast('error', `خطا در ارسال پاسخ: ${(err as Error).message}`);
+      }
+    },
+    [pushToast]
+  );
 
   const handleProbeTunnel = useCallback(async () => {
     if (!window.windGuide) return;
@@ -763,6 +785,7 @@ export default function App() {
                   onDisconnect={() => void handleDisconnect()}
                   onStartBenchmark={(mode, scope) => void handleStartBenchmark(mode, scope)}
                   onCancelBenchmark={() => void handleCancelBenchmark()}
+                  onRespondBenchmark={(action) => void handleRespondBenchmark(action)}
                   onProbeTunnel={() => void handleProbeTunnel()}
                   onRotateIp={() => void handleRotateIp()}
                   onFavoriteIp={() => void handleFavoriteIp()}
@@ -839,6 +862,129 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {benchmark?.pausedForConfirmation && benchmark.pausedCandidate && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4 animate-fade-slide"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="scan-confirm-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-emerald-500/35 bg-white dark:bg-[#111827] shadow-2xl p-6 space-y-5">
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-400 dark:border-emerald-500/30 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <h2
+                  id="scan-confirm-title"
+                  className="text-base font-bold text-slate-900 dark:text-white"
+                >
+                  متصل هستی! آی‌پی سالم و پایدار پیدا شد
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  اسکن موقتاً متوقف شد و الان به این سرور متصل هستی. می‌خواهی اسکن را برای بررسی{' '}
+                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                    {benchmark.remainingCount ?? 0} سرور دیگر
+                  </span>{' '}
+                  ادامه دهی یا همین‌جا متصل بمانی؟
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="fluent-subcard px-3 py-2">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">سرور / دیتاسنتر</div>
+                <div className="font-mono-ltr text-right font-bold text-slate-900 dark:text-white truncate mt-0.5">
+                  {benchmark.pausedCandidate.city}
+                  {benchmark.pausedCandidate.nickname
+                    ? ` (${benchmark.pausedCandidate.nickname})`
+                    : ''}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  {getCountryLabelFa(benchmark.pausedCandidate.country)}
+                </div>
+              </div>
+
+              <div className="fluent-subcard px-3 py-2">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">پروتکل و پورت</div>
+                <div className="font-mono-ltr text-right font-bold text-blue-600 dark:text-blue-400 mt-0.5">
+                  {formatProtocolLabel(
+                    (benchmark.pausedCandidate.actualProtocol ||
+                      benchmark.pausedCandidate.protocol) as WindscribeProtocol
+                  )}{' '}
+                  :{' '}
+                  {benchmark.pausedCandidate.actualPort && benchmark.pausedCandidate.actualPort > 0
+                    ? benchmark.pausedCandidate.actualPort
+                    : benchmark.pausedCandidate.port}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5 font-mono-ltr text-right">
+                  {benchmark.pausedCandidate.probesPassed}/{benchmark.pausedCandidate.probesTotal} تست
+                  موفق
+                </div>
+              </div>
+
+              <div className="fluent-subcard px-3 py-2">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">آی‌پی دریافتی</div>
+                <div className="font-mono-ltr text-right font-bold text-slate-900 dark:text-white truncate mt-0.5">
+                  {benchmark.pausedCandidate.assignedIp || '—'}
+                </div>
+              </div>
+
+              <div className="fluent-subcard px-3 py-2">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">پینگ / کیفیت</div>
+                <div className="font-mono-ltr text-right font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                  {benchmark.pausedCandidate.avgLatencyMs !== null
+                    ? `${benchmark.pausedCandidate.avgLatencyMs} ms`
+                    : '—'}
+                  {benchmark.pausedCandidate.jitterMs !== null &&
+                    benchmark.pausedCandidate.jitterMs !== undefined && (
+                      <span className="text-[10px] font-normal opacity-80">
+                        {' '}
+                        ±{benchmark.pausedCandidate.jitterMs}
+                      </span>
+                    )}
+                </div>
+                <div className="flex items-center justify-end gap-1.5 text-[10px] mt-0.5">
+                  {benchmark.pausedCandidate.throughputMbps !== null &&
+                    benchmark.pausedCandidate.throughputMbps !== undefined && (
+                      <span className="font-mono-ltr text-blue-600 dark:text-blue-400 font-semibold">
+                        {benchmark.pausedCandidate.throughputMbps} Mbps
+                      </span>
+                    )}
+                  {benchmark.pausedCandidate.qualityScore !== undefined && (
+                    <span className="text-slate-500 dark:text-slate-400">
+                      کیفیت {benchmark.pausedCandidate.qualityScore}/100
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                id="btn-scan-keep-connected"
+                type="button"
+                onClick={() => void handleRespondBenchmark('stop')}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 text-xs font-semibold transition-colors shadow-sm"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>نه، همین‌جا متصل بمان</span>
+              </button>
+
+              <button
+                id="btn-scan-continue"
+                type="button"
+                onClick={() => void handleRespondBenchmark('continue')}
+                className="flex-1 fluent-btn-primary justify-center rounded-xl px-4 py-2.5 text-xs font-semibold"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>بله، ادامه اسکن</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>

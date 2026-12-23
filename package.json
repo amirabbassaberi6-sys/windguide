@@ -1,7 +1,7 @@
 {
   "name": "windguide",
   "productName": "WindGuide",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "description": "Smart Windows 11 companion and carrier-aware controller for Windscribe VPN",
   "author": "WindGuide",
   "main": "dist-electron/electron/main.js",

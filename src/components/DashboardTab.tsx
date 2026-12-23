@@ -78,6 +78,7 @@ interface DashboardTabProps {
   onDisconnect: () => void;
   onStartBenchmark: (mode: BenchmarkMode, countryScope?: CountryFilterId) => void;
   onCancelBenchmark: () => void;
+  onRespondBenchmark: (action: 'continue' | 'stop') => void;
   onProbeTunnel: () => void;
   onRotateIp: () => void;
   onFavoriteIp: () => void;
@@ -181,6 +182,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   onDisconnect,
   onStartBenchmark,
   onCancelBenchmark,
+  onRespondBenchmark,
   onProbeTunnel,
   onRotateIp,
   onFavoriteIp,
@@ -1095,12 +1097,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           <div className="fluent-subcard p-4 space-y-3 border-blue-500/25">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                {benchmark.active ? (
-                  <Loader2 className="w-4 h-4 text-amber-500 animate-spin" />
+                {benchmark.pausedForConfirmation ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                ) : benchmark.active ? (
+                  <Loader2 className="w-4 h-4 text-amber-500 animate-spin shrink-0" />
                 ) : benchmark.winner ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                  <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
                 ) : (
-                  <AlertTriangle className="w-4 h-4 text-amber-500" />
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
                 )}
                 <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
                   {benchmark.phaseTextFa}
@@ -1113,6 +1117,41 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               )}
             </div>
 
+            {benchmark.pausedForConfirmation && benchmark.pausedCandidate && (
+              <div className="rounded-lg border border-emerald-500/35 bg-emerald-50/90 dark:bg-emerald-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed">
+                  <span className="font-bold">متصل هستی! </span>
+                  <span>
+                    سرور{' '}
+                    <span className="font-mono-ltr font-semibold">
+                      {benchmark.pausedCandidate.city}
+                      {benchmark.pausedCandidate.nickname
+                        ? ` (${benchmark.pausedCandidate.nickname})`
+                        : ''}
+                    </span>{' '}
+                    تایید شد. می‌خواهی اسکن ({benchmark.remainingCount ?? 0} سرور باقی‌مانده) ادامه
+                    یابد؟
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onRespondBenchmark('stop')}
+                    className="rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold transition-colors"
+                  >
+                    نه، همین‌جا بمان
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRespondBenchmark('continue')}
+                    className="fluent-btn-primary py-1.5 px-3 text-xs"
+                  >
+                    ادامه اسکن
+                  </button>
+                </div>
+              </div>
+            )}
+
             {benchmark.summaryNoteFa && (
               <div className="rounded-lg border border-amber-500/25 bg-amber-50/70 dark:bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
                 {benchmark.summaryNoteFa}
@@ -1123,11 +1162,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#1F2937] overflow-hidden">
                 <div
                   className={`h-full transition-all duration-300 ${
-                    benchmark.active
-                      ? 'bg-[#2563EB]'
-                      : benchmark.winner
-                        ? 'bg-emerald-500'
-                        : 'bg-amber-500'
+                    benchmark.pausedForConfirmation
+                      ? 'bg-emerald-500'
+                      : benchmark.active
+                        ? 'bg-[#2563EB]'
+                        : benchmark.winner
+                          ? 'bg-emerald-500'
+                          : 'bg-amber-500'
                   }`}
                   style={{ width: `${Math.max(benchmark.active ? 6 : 0, progressPct)}%` }}
                 />

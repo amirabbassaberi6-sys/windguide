@@ -228,6 +228,10 @@ export interface BenchmarkProgress {
   runId: string;
   active: boolean;
   cancelling: boolean;
+  pausedForConfirmation?: boolean;
+  pausedCandidate?: BenchmarkCandidateResult | null;
+  remainingCount?: number;
+  stoppedByUserChoice?: boolean;
   mode: BenchmarkMode;
   countryScope: CountryFilterId;
   carrierId: CarrierId;
@@ -377,6 +381,7 @@ export interface WindGuideApi {
   probeTunnel: () => Promise<TunnelProbeResult>;
   startBenchmark: (mode: BenchmarkMode, countryScope?: CountryFilterId) => Promise<BenchmarkProgress>;
   cancelBenchmark: () => Promise<void>;
+  respondBenchmark: (action: 'continue' | 'stop') => Promise<boolean>;
   submitFeedback: (payload: {
     carrierId: CarrierId;
     city: string;

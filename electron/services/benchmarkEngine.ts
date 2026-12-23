@@ -402,6 +402,10 @@ export async function verifyTunnelConnectivity(
 
 type ProgressListener = (progress: BenchmarkProgress) => void;
 type HistoryChangedListener = () => void;
+type ConfirmedConnectListener = (payload: {
+  candidate: BenchmarkCandidateResult;
+  probe: TunnelProbeResult;
+}) => void;
 
 export interface PlannedCandidate {
   city: string;
@@ -461,10 +465,12 @@ export class BenchmarkEngine {
 
   private readonly progressListeners = new Set<ProgressListener>();
   private readonly historyListeners = new Set<HistoryChangedListener>();
+  private readonly confirmedConnectListeners = new Set<ConfirmedConnectListener>();
 
   private currentProgress: BenchmarkProgress | null = null;
   private cancelRequested = false;
   private activeProbeAbort: AbortController | null = null;
+  private pauseResolver: ((action: 'continue' | 'stop') => void) | null = null;
   private running = false;
 
   constructor(
@@ -479,6 +485,14 @@ export class BenchmarkEngine {
 
   public isRunning(): boolean {
     return this.running;
+  }
+
+  public isPaused(): boolean {
+    return this.pauseResolver !== null;
+  }
+
+  public isActivelyScanning(): boolean {
+    return this.running && this.pauseResolver === null;
   }
 
   public getCurrentProgress(): BenchmarkProgress | null {
@@ -499,9 +513,27 @@ export class BenchmarkEngine {
     };
   }
 
+  public subscribeConfirmedConnect(listener: ConfirmedConnectListener): () => void {
+    this.confirmedConnectListeners.add(listener);
+    return () => {
+      this.confirmedConnectListeners.delete(listener);
+    };
+  }
+
+  private notifyConfirmedConnect(candidate: BenchmarkCandidateResult, probe: TunnelProbeResult): void {
+    for (const listener of this.confirmedConnectListeners) {
+      try {
+        listener({ candidate: { ...candidate }, probe: { ...probe } });
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
   private emitProgress(progress: BenchmarkProgress): void {
     this.currentProgress = {
       ...progress,
+      pausedCandidate: progress.pausedCandidate ? { ...progress.pausedCandidate } : null,
       candidates: progress.candidates.map((c) => ({ ...c })),
       winner: progress.winner ? { ...progress.winner } : null,
     };
@@ -524,8 +556,31 @@ export class BenchmarkEngine {
     }
   }
 
+  public respondToConfirmation(action: 'continue' | 'stop'): boolean {
+    if (!this.pauseResolver) return false;
+    const resolve = this.pauseResolver;
+    this.pauseResolver = null;
+    resolve(action);
+    return true;
+  }
+
+  private waitForUserConfirmation(): Promise<'continue' | 'stop'> {
+    return new Promise((resolve) => {
+      this.pauseResolver = resolve;
+    });
+  }
+
   public requestCancel(): void {
     if (!this.running || !this.currentProgress) return;
+    if (this.pauseResolver) {
+      this.diagnostics.log({
+        source: 'benchmark',
+        level: 'info',
+        title: 'اسکن در حالت انتظار متوقف شد؛ اتصال سالم فعلی حفظ می‌شود',
+      });
+      this.respondToConfirmation('stop');
+      return;
+    }
     this.cancelRequested = true;
     this.activeProbeAbort?.abort();
     this.diagnostics.log({
@@ -925,6 +980,8 @@ export class BenchmarkEngine {
       let proLockedReplacements = 0;
       const maxProReplacements = Math.max(targetTestCount, 4);
       let currentlyConnectedCandidateId: string | null = null;
+      let stoppedByUserChoice = false;
+      let preferredKeepCandidate: BenchmarkCandidateResult | null = null;
 
       const popNextReserve = (excludeBlockedProtos: boolean): BenchmarkCandidateResult | null => {
         for (let idx = 0; idx < reserveQueue.length; idx++) {
@@ -1239,7 +1296,64 @@ export class BenchmarkEngine {
         currentlyConnectedCandidateId = cand.id;
 
         this.notifyHistoryChanged();
-        this.emitProgress(progress);
+        this.notifyConfirmedConnect(cand, probe);
+
+        const remainingQueuedCount = candidates
+          .slice(i + 1)
+          .filter((c) => c.status === 'queued').length;
+
+        if (remainingQueuedCount > 0) {
+          const passedLabel = cand.nickname ? `${cand.city} (${cand.nickname})` : cand.city;
+          const speedBadge =
+            cand.throughputMbps !== null && cand.throughputMbps !== undefined
+              ? ` • ${cand.throughputMbps} Mbps`
+              : '';
+          progress.winner = cand;
+          progress.pausedForConfirmation = true;
+          progress.pausedCandidate = cand;
+          progress.remainingCount = remainingQueuedCount;
+          progress.phaseTextFa = `متصل هستی به ${passedLabel} (${effectiveProto}:${effectivePort} • پینگ ${cand.avgLatencyMs}ms${speedBadge}) — می‌خواهی اسکن ادامه یابد؟`;
+          this.diagnostics.log({
+            source: 'benchmark',
+            level: 'success',
+            title: `آی‌پی سالم و پایدار پیدا شد؛ اسکن متوقف و منتظر پاسخ کاربر است`,
+            detail: `${passedLabel} | ${cand.assignedIp || '—'} | ${effectiveProto}:${effectivePort} | پینگ ${cand.avgLatencyMs}ms${speedBadge} | باقی‌مانده: ${remainingQueuedCount}`,
+          });
+          const choicePromise = this.waitForUserConfirmation();
+          this.emitProgress(progress);
+
+          const choice = await choicePromise;
+          progress.pausedForConfirmation = false;
+          progress.pausedCandidate = null;
+          progress.remainingCount = 0;
+
+          if (choice === 'stop') {
+            stoppedByUserChoice = true;
+            preferredKeepCandidate = cand;
+            for (let j = i + 1; j < candidates.length; j++) {
+              if (candidates[j].status === 'queued') {
+                candidates[j].status = 'cancelled';
+              }
+            }
+            this.diagnostics.log({
+              source: 'benchmark',
+              level: 'info',
+              title: `کاربر توقف اسکن را انتخاب کرد — اتصال به ${passedLabel} حفظ شد`,
+            });
+            this.emitProgress(progress);
+            break;
+          }
+
+          this.diagnostics.log({
+            source: 'benchmark',
+            level: 'info',
+            title: `کاربر ادامه اسکن را انتخاب کرد (${remainingQueuedCount} سرور باقی‌مانده)`,
+          });
+          progress.phaseTextFa = `در حال ادامه اسکن (${remainingQueuedCount} سرور باقی‌مانده)...`;
+          this.emitProgress(progress);
+        } else {
+          this.emitProgress(progress);
+        }
       }
 
       // Rank passed candidates by real-time composite qualityScore -> packet pass rate -> median RTT -> stabilityScore
@@ -1258,10 +1372,31 @@ export class BenchmarkEngine {
           return (b.stabilityScore ?? 0) - (a.stabilityScore ?? 0);
         });
 
-      let activeWinner: BenchmarkCandidateResult | null = passed[0] ?? null;
+      let activeWinner: BenchmarkCandidateResult | null =
+        stoppedByUserChoice && preferredKeepCandidate
+          ? preferredKeepCandidate
+          : (passed[0] ?? null);
       progress.winner = activeWinner;
+      progress.stoppedByUserChoice = stoppedByUserChoice;
 
-      if (passed.length > 0) {
+      if (stoppedByUserChoice && preferredKeepCandidate) {
+        const keepProto =
+          normalizeValidProtocol(preferredKeepCandidate.actualProtocol) ??
+          preferredKeepCandidate.protocol;
+        const keepPort =
+          preferredKeepCandidate.actualPort && preferredKeepCandidate.actualPort > 0
+            ? preferredKeepCandidate.actualPort
+            : preferredKeepCandidate.port;
+        const keepLabel = preferredKeepCandidate.nickname
+          ? `${preferredKeepCandidate.city} (${preferredKeepCandidate.nickname})`
+          : preferredKeepCandidate.city;
+        const speedBadge =
+          preferredKeepCandidate.throughputMbps !== null &&
+          preferredKeepCandidate.throughputMbps !== undefined
+            ? ` • ${preferredKeepCandidate.throughputMbps} Mbps`
+            : '';
+        progress.phaseTextFa = `متصل هستی به ${keepLabel} (${keepProto}:${keepPort}) با پینگ ${preferredKeepCandidate.avgLatencyMs}ms${speedBadge} — اسکن متوقف شد.`;
+      } else if (passed.length > 0) {
         let connectedWinner: BenchmarkCandidateResult | null = null;
         const maxFallbackTries = Math.min(passed.length, 3);
 
@@ -1344,6 +1479,9 @@ export class BenchmarkEngine {
 
       progress.active = false;
       progress.cancelling = false;
+      progress.pausedForConfirmation = false;
+      progress.pausedCandidate = null;
+      progress.remainingCount = 0;
       progress.finishedAt = new Date().toISOString();
       this.emitProgress(progress);
 
@@ -1357,6 +1495,11 @@ export class BenchmarkEngine {
 
       return this.currentProgress!;
     } finally {
+      if (this.pauseResolver) {
+        const resolve = this.pauseResolver;
+        this.pauseResolver = null;
+        resolve('stop');
+      }
       this.activeProbeAbort = null;
       this.running = false;
       this.cancelRequested = false;

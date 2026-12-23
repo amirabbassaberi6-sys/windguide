@@ -119,7 +119,10 @@ function updateTrayDisplay(): void {
   const carrierLabel = CARRIER_PRESETS[carrier.carrierId]?.shortLabel ?? 'نامشخص';
 
   let vpnLabel = 'قطع';
-  if (benchmarkEngine.isRunning()) {
+  if (benchmarkEngine.isPaused()) {
+    const p = benchmarkEngine.getCurrentProgress()?.pausedCandidate;
+    vpnLabel = `متصل${p?.city ? ` (${p.city})` : ''} — منتظر تایید ادامه اسکن`;
+  } else if (benchmarkEngine.isRunning()) {
     vpnLabel = 'در حال اسکن هوشمند...';
   } else if (isConnected) {
     vpnLabel = `متصل${vpn?.city ? ` (${vpn.city})` : ''}`;
@@ -197,6 +200,9 @@ function updateTrayDisplay(): void {
 }
 
 async function performDisconnect(): Promise<WindscribeStatus> {
+  if (benchmarkEngine.isPaused()) {
+    benchmarkEngine.respondToConfirmation('stop');
+  }
   const status = await cliService.disconnect(5000);
   lastTunnelProbe = null;
   sendToRenderer('event:tunnel-probe-updated', null);
@@ -412,7 +418,7 @@ function createSystemTray(): void {
 function startStatusPolling(): void {
   if (statusPollTimer) return;
   statusPollTimer = setInterval(() => {
-    if (statusPollInFlight || benchmarkEngine.isRunning() || quickConnectInFlight) return;
+    if (statusPollInFlight || benchmarkEngine.isActivelyScanning() || quickConnectInFlight) return;
     statusPollInFlight = true;
     void (async () => {
       try {
@@ -906,7 +912,7 @@ if (!gotSingleInstanceLock) {
     cliService = new WindscribeCliService(diagnostics, storage.getSettings().cliPath);
     carrierDetector = new CarrierDetectorService(diagnostics, storage, cliService);
     benchmarkEngine = new BenchmarkEngine(diagnostics, storage, cliService);
-    carrierDetector.setPauseGuard(() => benchmarkEngine.isRunning() || quickConnectInFlight);
+    carrierDetector.setPauseGuard(() => benchmarkEngine.isActivelyScanning() || quickConnectInFlight);
     appUpdater = new AppUpdaterService({
       diagnostics,
       storage,
@@ -930,6 +936,15 @@ if (!gotSingleInstanceLock) {
     benchmarkEngine.subscribeProgress((progress) => {
       sendToRenderer('event:benchmark-progress', progress);
       updateTrayDisplay();
+    });
+
+    benchmarkEngine.subscribeConfirmedConnect(({ probe }) => {
+      lastTunnelProbe = probe;
+      sendToRenderer('event:tunnel-probe-updated', probe);
+      void cliService.getStatus({ quietLog: true }).then((st) => {
+        sendToRenderer('event:status-updated', st);
+        updateTrayDisplay();
+      });
     });
 
     benchmarkEngine.subscribeHistoryChanged(() => {
