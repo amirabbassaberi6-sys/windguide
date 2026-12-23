@@ -306,7 +306,7 @@ export function createDefaultSettings(): AppSettings {
     theme: 'dark',
     minimizeToTray: true,
     scanConnectTimeoutSec: 14,
-    quickScanCount: 3,
+    quickScanCount: 10,
     deepScanCount: 6,
     carrierProfiles: createDefaultCarrierProfiles(),
     checkedGuiTips: {},

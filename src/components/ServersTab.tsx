@@ -241,7 +241,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
               className="fluent-btn-primary py-1.5 px-3.5 text-xs"
             >
               <Radar className="w-3.5 h-3.5" />
-              <span>اسکن هوشمند {activeFilterLabel}</span>
+              <span>اسکن عمیق همه لوکیشن‌های {activeFilterLabel}</span>
             </button>
           </div>
         </div>

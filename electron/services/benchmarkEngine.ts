@@ -3,6 +3,7 @@ import { CARRIER_PRESETS } from '../../shared/presets';
 import { buildRecordId, computeStabilityScore } from '../../shared/scoring';
 import {
   classifyLocationCountry,
+  getCountryBucketKey,
   getCountryLabelFa,
   matchesCountryFilter,
 } from '../../shared/serverCatalog';
@@ -412,6 +413,7 @@ export interface PlannedCandidate {
   nickname?: string;
   connectTarget: string;
   country: Exclude<CountryFilterId, 'all' | 'top5'>;
+  countryBucket?: string;
   protocol: WindscribeProtocol;
   port: number;
   isProven?: boolean;
@@ -427,6 +429,7 @@ interface CandidateLocationItem {
   nickname?: string;
   connectTarget: string;
   country: Exclude<CountryFilterId, 'all' | 'top5'>;
+  countryBucket: string;
   isProOnly: boolean;
   is10Gbps: boolean;
 }
@@ -596,11 +599,12 @@ export class BenchmarkEngine {
   }
 
   /**
-   * Builds a diverse, Pro-aware candidate plan (`initial` + `reserve`):
-   * - Always prioritizes unlocked (`!isProOnly`) servers first in ALL scopes.
-   * - Caps proven history slots so Quick & Deep scans always explore fresh cities & alternate protocols.
-   * - Interleaves distinct cities and distinct protocol families (never sweeps 6× wireguard:443 blindly).
-   * - Builds a rich reserve pool to replace Pro-locked or adaptively pivoted candidates live.
+   * Builds a per-country location plan (`initial` + `reserve`):
+   * - Quick Scan (`mode === 'quick'`): up to `settings.quickScanCount` (default 10) unique locations PER country,
+   *   with any overflow locations stored in `reserve` (tagged by `countryBucket`) for same-country Pro replacement.
+   * - Deep Scan (`mode === 'deep'`): ALL non-disabled, non-pro-locked unique locations of the selected country/scope.
+   * - Interleaves countries round-robin in multi-country scopes (`top5` / `all`) while prioritizing proven records,
+   *   unlocked (`!isProOnly`) servers, carrier-preferred cities, 10Gbps nodes, and distinct cities before secondary datacenters.
    */
   public buildCandidateMatrix(
     carrierId: CarrierId,
@@ -609,11 +613,7 @@ export class BenchmarkEngine {
     locationsResult: LocationsResult
   ): CandidateMatrixPlan {
     const settings = this.storage.getSettings();
-    const limit = Math.max(
-      1,
-      mode === 'quick' ? settings.quickScanCount : settings.deepScanCount
-    );
-    const poolTarget = Math.min(Math.max(limit * 3 + 6, 18), 40);
+    const perCountryQuickCap = Math.max(1, settings.quickScanCount || 10);
     const lockedSet = new Set(this.storage.getProLockedCities().map((c) => c.toLowerCase()));
 
     const customProfile = settings.carrierProfiles[carrierId] ?? CARRIER_PRESETS[carrierId];
@@ -622,151 +622,70 @@ export class BenchmarkEngine {
       customProfile.priorityProtocols.length > 0
         ? customProfile.priorityProtocols
         : preset.priorityProtocols;
-
-    const diverseProtos = orderProtocolsForDiversity(
-      rawProtos.length > 0 ? rawProtos : [{ protocol: 'wireguard', port: 443 }]
-    );
     const primaryProto = rawProtos[0] ?? { protocol: 'wireguard' as WindscribeProtocol, port: 443 };
-    const altProtos = diverseProtos.filter((p) => p.protocol !== primaryProto.protocol);
-    const secondarySameProto = rawProtos.find(
-      (p) => p.protocol === primaryProto.protocol && p.port !== primaryProto.port
-    );
 
-    const scopedLocs = locationsResult.locations.filter(
-      (loc) =>
-        !loc.isDisabled &&
-        !lockedSet.has(loc.city.toLowerCase()) &&
-        !lockedSet.has(loc.connectTarget.toLowerCase()) &&
-        matchesCountryFilter(loc.country, countryScope)
-    );
+    const rawCities =
+      customProfile.candidateCities.length > 0
+        ? customProfile.candidateCities
+        : preset.candidateCities;
+    const candidateCityOrder = new Map<string, number>();
+    rawCities.forEach((city, idx) => {
+      const k = city.toLowerCase();
+      if (!candidateCityOrder.has(k)) candidateCityOrder.set(k, idx);
+    });
 
-    // Build ordered candidate location list
-    let orderedLocations: CandidateLocationItem[] = [];
-
-    if (countryScope !== 'all') {
-      const sortedLocs = [...scopedLocs].sort((a, b) => {
-        if (a.isProOnly !== b.isProOnly) return a.isProOnly ? 1 : -1;
-        if (a.is10Gbps !== b.is10Gbps) return a.is10Gbps ? -1 : 1;
-        return 0;
-      });
-
-      const distinctCityFirst: CandidateLocationItem[] = [];
-      const secondaryDatacenters: CandidateLocationItem[] = [];
-      const seenCity = new Set<string>();
-      for (const loc of sortedLocs) {
-        const item: CandidateLocationItem = {
-          city: loc.city,
-          nickname: loc.nickname,
-          connectTarget: loc.connectTarget,
-          country: loc.country,
-          isProOnly: loc.isProOnly,
-          is10Gbps: loc.is10Gbps,
-        };
-        const key = loc.city.toLowerCase();
-        if (!seenCity.has(key)) {
-          seenCity.add(key);
-          distinctCityFirst.push(item);
-        } else {
-          secondaryDatacenters.push(item);
-        }
-      }
-      orderedLocations = [...distinctCityFirst, ...secondaryDatacenters];
-    } else {
-      const rawCities =
-        customProfile.candidateCities.length > 0
-          ? customProfile.candidateCities
-          : preset.candidateCities;
-
-      const locByCity = new Map<string, (typeof scopedLocs)[number]>();
-      for (const loc of scopedLocs) {
-        const k = loc.city.toLowerCase();
-        const existing = locByCity.get(k);
-        if (
-          !existing ||
-          (!loc.isProOnly && existing.isProOnly) ||
-          (loc.isProOnly === existing.isProOnly && loc.is10Gbps && !existing.is10Gbps)
-        ) {
-          locByCity.set(k, loc);
-        }
-      }
-
-      const cityItems: CandidateLocationItem[] = [];
-      const seenCity = new Set<string>();
-
-      for (const c of rawCities) {
-        const key = c.toLowerCase();
-        if (seenCity.has(key) || lockedSet.has(key)) continue;
-        if (locationsResult.supported && !locByCity.has(key)) continue;
-        const matched = locByCity.get(key);
-        seenCity.add(key);
-        cityItems.push({
-          city: matched?.city ?? c,
-          nickname: matched?.nickname,
-          connectTarget: matched?.connectTarget ?? c,
-          country: matched?.country ?? classifyLocationCountry('', c),
-          isProOnly: matched?.isProOnly ?? false,
-          is10Gbps: matched?.is10Gbps ?? false,
-        });
-      }
-
-      // Append additional unlocked cities from live locations so reserve pool is never starved
-      for (const loc of scopedLocs) {
-        const key = loc.city.toLowerCase();
-        if (seenCity.has(key)) continue;
-        seenCity.add(key);
-        cityItems.push({
-          city: loc.city,
-          nickname: loc.nickname,
-          connectTarget: loc.connectTarget,
-          country: loc.country,
-          isProOnly: loc.isProOnly,
-          is10Gbps: loc.is10Gbps,
-        });
-      }
-
-      // Always prioritize unlocked (!isProOnly) cities first while preserving carrier city order within each group
-      const unlocked = cityItems.filter((item) => !item.isProOnly);
-      const proOnly = cityItems.filter((item) => item.isProOnly);
-      orderedLocations = [...unlocked, ...proOnly];
-    }
-
-    if (orderedLocations.length === 0) {
-      const defaults: CandidateLocationItem[] = [
-        { city: 'Frankfurt', connectTarget: 'Frankfurt', country: 'de', isProOnly: false, is10Gbps: true },
-        { city: 'Amsterdam', connectTarget: 'Amsterdam', country: 'nl', isProOnly: false, is10Gbps: true },
-        { city: 'London', connectTarget: 'London', country: 'uk', isProOnly: false, is10Gbps: true },
-        { city: 'New York', connectTarget: 'New York', country: 'us', isProOnly: false, is10Gbps: true },
-        { city: 'Tokyo', connectTarget: 'Tokyo', country: 'jp', isProOnly: false, is10Gbps: true },
-      ];
-      orderedLocations = defaults.filter((d) => !lockedSet.has(d.city.toLowerCase()));
-    }
-
-    const allPlanned: PlannedCandidate[] = [];
-    const seenKeys = new Set<string>();
-
-    const tryPush = (item: PlannedCandidate, maxLen = poolTarget): boolean => {
-      if (allPlanned.length >= maxLen) return false;
+    // Deduplicate active, non-locked locations by connectTarget (preserving unlocked / 10Gbps entries)
+    const locByTarget = new Map<string, CandidateLocationItem>();
+    for (const loc of locationsResult.locations) {
+      if (loc.isDisabled) continue;
       if (
-        lockedSet.has(item.city.toLowerCase()) ||
-        lockedSet.has(item.connectTarget.toLowerCase())
+        lockedSet.has(loc.city.toLowerCase()) ||
+        lockedSet.has(loc.connectTarget.toLowerCase())
       ) {
-        return false;
+        continue;
       }
-      const key = `${item.connectTarget.toLowerCase()}::${item.protocol}:${item.port}`;
-      if (seenKeys.has(key)) return false;
-      seenKeys.add(key);
-      allPlanned.push(item);
-      return true;
-    };
+      if (!matchesCountryFilter(loc.country, countryScope)) continue;
 
-    // 1. Cap proven history re-verification slots so Quick & Deep Scans always explore fresh servers & protocols
-    const maxProvenInitial =
-      limit <= 1
-        ? 1
-        : mode === 'quick'
-          ? Math.min(limit >= 4 ? 2 : 1, limit - 1)
-          : Math.min(2, Math.max(1, Math.floor(limit / 3)));
+      const targetKey = loc.connectTarget.toLowerCase();
+      const candidateItem: CandidateLocationItem = {
+        city: loc.city,
+        nickname: loc.nickname,
+        connectTarget: loc.connectTarget,
+        country: loc.country,
+        countryBucket: getCountryBucketKey(loc),
+        isProOnly: loc.isProOnly,
+        is10Gbps: loc.is10Gbps,
+      };
+      const existing = locByTarget.get(targetKey);
+      if (
+        !existing ||
+        (!candidateItem.isProOnly && existing.isProOnly) ||
+        (candidateItem.isProOnly === existing.isProOnly &&
+          candidateItem.is10Gbps &&
+          !existing.is10Gbps)
+      ) {
+        locByTarget.set(targetKey, candidateItem);
+      }
+    }
 
+    let uniqueLocations = Array.from(locByTarget.values());
+
+    if (uniqueLocations.length === 0) {
+      const defaults: CandidateLocationItem[] = [
+        { city: 'Frankfurt', connectTarget: 'Frankfurt', country: 'de', countryBucket: 'de', isProOnly: false, is10Gbps: true },
+        { city: 'Amsterdam', connectTarget: 'Amsterdam', country: 'nl', countryBucket: 'nl', isProOnly: false, is10Gbps: true },
+        { city: 'London', connectTarget: 'London', country: 'uk', countryBucket: 'uk', isProOnly: false, is10Gbps: true },
+        { city: 'New York', connectTarget: 'New York', country: 'us', countryBucket: 'us', isProOnly: false, is10Gbps: true },
+        { city: 'Tokyo', connectTarget: 'Tokyo', country: 'jp', countryBucket: 'jp', isProOnly: false, is10Gbps: true },
+      ];
+      uniqueLocations = defaults.filter(
+        (d) =>
+          matchesCountryFilter(d.country, countryScope) &&
+          !lockedSet.has(d.city.toLowerCase())
+      );
+    }
+
+    // Index best proven history record per city/nickname for this carrier
     const provenRecords = this.storage
       .getHistory()
       .filter((r) => {
@@ -781,83 +700,146 @@ export class BenchmarkEngine {
       })
       .sort((a, b) => computeStabilityScore(b).total - computeStabilityScore(a).total);
 
-    const overflowProven: PlannedCandidate[] = [];
-    let provenAddedToInitial = 0;
-
+    const bestProvenByKey = new Map<string, (typeof provenRecords)[number]>();
     for (const rec of provenRecords) {
-      const matchedLoc = scopedLocs.find(
-        (l) =>
-          l.city.toLowerCase() === rec.city.toLowerCase() &&
-          (!rec.nickname || l.nickname.toLowerCase() === rec.nickname.toLowerCase())
-      );
-      const planned: PlannedCandidate = {
-        city: matchedLoc?.city ?? rec.city,
-        nickname: matchedLoc?.nickname ?? rec.nickname,
-        connectTarget: matchedLoc?.connectTarget ?? rec.city,
-        country: matchedLoc?.country ?? rec.country ?? classifyLocationCountry('', rec.city),
-        protocol: rec.protocol,
-        port: rec.port,
-        isProven: true,
+      if (rec.nickname) {
+        const nickKey = `${rec.city.toLowerCase()}::${rec.nickname.toLowerCase()}`;
+        if (!bestProvenByKey.has(nickKey)) bestProvenByKey.set(nickKey, rec);
+      }
+      const cityKey = `${rec.city.toLowerCase()}::*`;
+      if (!bestProvenByKey.has(cityKey)) bestProvenByKey.set(cityKey, rec);
+    }
+
+    const findProvenForLoc = (loc: CandidateLocationItem) => {
+      if (loc.nickname) {
+        const exact = bestProvenByKey.get(`${loc.city.toLowerCase()}::${loc.nickname.toLowerCase()}`);
+        if (exact) return exact;
+      }
+      return bestProvenByKey.get(`${loc.city.toLowerCase()}::*`);
+    };
+
+    // Group locations by country bucket
+    const bucketMap = new Map<string, CandidateLocationItem[]>();
+    for (const loc of uniqueLocations) {
+      const list = bucketMap.get(loc.countryBucket) ?? [];
+      list.push(loc);
+      bucketMap.set(loc.countryBucket, list);
+    }
+
+    // Order locations inside each bucket:
+    // unlocked -> proven -> carrier candidate city order -> 10Gbps -> distinct cities before secondary datacenters
+    const orderedBuckets = new Map<string, PlannedCandidate[]>();
+    for (const [bucketKey, items] of bucketMap.entries()) {
+      const sorted = [...items].sort((a, b) => {
+        if (a.isProOnly !== b.isProOnly) return a.isProOnly ? 1 : -1;
+        const provA = Boolean(findProvenForLoc(a));
+        const provB = Boolean(findProvenForLoc(b));
+        if (provA !== provB) return provA ? -1 : 1;
+        if (provA && provB) {
+          const scoreA = computeStabilityScore(findProvenForLoc(a)!).total;
+          const scoreB = computeStabilityScore(findProvenForLoc(b)!).total;
+          if (scoreB !== scoreA) return scoreB - scoreA;
+        }
+        const candA = candidateCityOrder.get(a.city.toLowerCase()) ?? 9999;
+        const candB = candidateCityOrder.get(b.city.toLowerCase()) ?? 9999;
+        if (candA !== candB) return candA - candB;
+        if (a.is10Gbps !== b.is10Gbps) return a.is10Gbps ? -1 : 1;
+        return 0;
+      });
+
+      const distinctCitiesFirst: CandidateLocationItem[] = [];
+      const secondaryDatacenters: CandidateLocationItem[] = [];
+      const seenCity = new Set<string>();
+      for (const item of sorted) {
+        const cKey = item.city.toLowerCase();
+        if (!seenCity.has(cKey)) {
+          seenCity.add(cKey);
+          distinctCitiesFirst.push(item);
+        } else {
+          secondaryDatacenters.push(item);
+        }
+      }
+
+      const finalBucketItems = [...distinctCitiesFirst, ...secondaryDatacenters].map((loc) => {
+        const proven = findProvenForLoc(loc);
+        return {
+          city: loc.city,
+          nickname: loc.nickname,
+          connectTarget: loc.connectTarget,
+          country: loc.country,
+          countryBucket: bucketKey,
+          protocol: proven?.protocol ?? primaryProto.protocol,
+          port: proven?.port ?? primaryProto.port,
+          isProven: Boolean(proven),
+        };
+      });
+
+      orderedBuckets.set(bucketKey, finalBucketItems);
+    }
+
+    // Order country buckets: carrier-preferred cities first, then EU-close priority order (de, nl, uk, us, jp), then alpha
+    const regionPriority = new Map<string, number>([
+      ['de', 0],
+      ['nl', 1],
+      ['uk', 2],
+      ['us', 3],
+      ['jp', 4],
+    ]);
+    const bucketKeys = Array.from(orderedBuckets.keys()).sort((a, b) => {
+      const bestCandRank = (bk: string) => {
+        const items = orderedBuckets.get(bk) ?? [];
+        let best = 9999;
+        for (const it of items) {
+          const r = candidateCityOrder.get(it.city.toLowerCase());
+          if (r !== undefined && r < best) best = r;
+        }
+        return best;
       };
-      if (provenAddedToInitial < maxProvenInitial) {
-        if (tryPush(planned, limit)) {
-          provenAddedToInitial += 1;
+      const rankA = bestCandRank(a);
+      const rankB = bestCandRank(b);
+      if (rankA !== rankB) return rankA - rankB;
+
+      const prioA = regionPriority.get(a) ?? 100;
+      const prioB = regionPriority.get(b) ?? 100;
+      if (prioA !== prioB) return prioA - prioB;
+
+      return a.localeCompare(b);
+    });
+
+    // Slice each bucket: Quick Scan -> up to perCountryQuickCap (default 10) + same-country reserve;
+    // Deep Scan -> ALL locations in the bucket (empty reserve)
+    const initialSlices: PlannedCandidate[][] = [];
+    const reserveSlices: PlannedCandidate[][] = [];
+
+    for (const bk of bucketKeys) {
+      const items = orderedBuckets.get(bk) ?? [];
+      if (mode === 'quick') {
+        initialSlices.push(items.slice(0, perCountryQuickCap));
+        if (items.length > perCountryQuickCap) {
+          reserveSlices.push(items.slice(perCountryQuickCap));
         }
       } else {
-        overflowProven.push(planned);
+        initialSlices.push(items);
       }
     }
 
-    // 2. Diverse Core Waves (interleaving distinct cities AND distinct protocol families)
-    // Wave A: Top 2 distinct locations on Primary Protocol
-    if (orderedLocations[0]) {
-      tryPush({ ...orderedLocations[0], protocol: primaryProto.protocol, port: primaryProto.port });
-    }
-    if (orderedLocations[1]) {
-      tryPush({ ...orderedLocations[1], protocol: primaryProto.protocol, port: primaryProto.port });
-    }
-
-    // Wave B: Anti-censorship alternative protocol #1 (e.g. wstunnel or stealth) on best location
-    if (orderedLocations[0] && altProtos[0]) {
-      tryPush({ ...orderedLocations[0], protocol: altProtos[0].protocol, port: altProtos[0].port });
-    }
-
-    // Wave C (Deep & larger scans): 3rd distinct city on Primary Protocol + alt protocol #2 on 2nd location
-    if (orderedLocations[2]) {
-      tryPush({ ...orderedLocations[2], protocol: primaryProto.protocol, port: primaryProto.port });
-    }
-    if (orderedLocations[1] && altProtos[1]) {
-      tryPush({ ...orderedLocations[1], protocol: altProtos[1].protocol, port: altProtos[1].port });
-    } else if (orderedLocations[1] && altProtos[0]) {
-      tryPush({ ...orderedLocations[1], protocol: altProtos[0].protocol, port: altProtos[0].port });
-    }
-
-    // Wave D: Secondary port on Primary Protocol (e.g., wireguard:53 or wireguard:123)
-    if (orderedLocations[0] && secondarySameProto) {
-      tryPush({
-        ...orderedLocations[0],
-        protocol: secondarySameProto.protocol,
-        port: secondarySameProto.port,
-      });
-    }
-
-    // Wave E: Remaining distinct protocol families on top locations (interleaved round-robin)
-    const maxCityIndex = Math.min(orderedLocations.length, 10);
-    for (let cityIdx = 0; cityIdx < maxCityIndex && allPlanned.length < poolTarget; cityIdx++) {
-      const loc = orderedLocations[cityIdx];
-      for (const proto of diverseProtos) {
-        tryPush({ ...loc, protocol: proto.protocol, port: proto.port });
-        if (allPlanned.length >= poolTarget) break;
+    // Interleave round-robin across countries so multi-country scans test diverse regions early
+    const interleaveRoundRobin = (slices: PlannedCandidate[][]): PlannedCandidate[] => {
+      const out: PlannedCandidate[] = [];
+      let maxLen = 0;
+      for (const s of slices) {
+        if (s.length > maxLen) maxLen = s.length;
       }
-    }
+      for (let row = 0; row < maxLen; row++) {
+        for (const s of slices) {
+          if (row < s.length) out.push(s[row]);
+        }
+      }
+      return out;
+    };
 
-    // Wave F: Overflow proven records into reserve pool (useful if Pro-locked or pivot replacements trigger)
-    for (const p of overflowProven) {
-      tryPush(p, poolTarget);
-    }
-
-    const initial = allPlanned.slice(0, limit);
-    const reserve = allPlanned.slice(limit);
+    const initial = interleaveRoundRobin(initialSlices);
+    const reserve = interleaveRoundRobin(reserveSlices);
 
     return { initial, reserve };
   }
@@ -939,13 +921,23 @@ export class BenchmarkEngine {
       const locationsResult = await this.cli.getLocations(false);
       const plan = this.buildCandidateMatrix(carrierId, mode, countryScope, locationsResult);
       const reserveQueue: PlannedCandidate[] = [...plan.reserve];
-      const scheduledIds = new Set<string>();
+      const scheduledTargets = new Set<string>();
+      const bucketByTarget = new Map<string, string>();
+
+      for (const item of [...plan.initial, ...plan.reserve]) {
+        bucketByTarget.set(item.connectTarget.toLowerCase(), item.countryBucket || item.country);
+      }
 
       const candidates: BenchmarkCandidateResult[] = plan.initial.map((item) => {
         const c = this.toCandidateResult(carrierId, item, probeCount);
-        scheduledIds.add(c.id);
+        scheduledTargets.add(item.connectTarget.toLowerCase());
         return c;
       });
+
+      const scanModeText =
+        mode === 'quick'
+          ? `سریع (تا ${Math.max(1, this.storage.getSettings().quickScanCount || 10)} لوکیشن از هر کشور)`
+          : 'عمیق (تمام لوکیشن‌ها)';
 
       const progress: BenchmarkProgress = {
         runId,
@@ -956,7 +948,7 @@ export class BenchmarkEngine {
         carrierId,
         currentIndex: 0,
         total: candidates.length,
-        phaseTextFa: `آماده‌سازی ${candidates.length} کاندیدا (${scopeLabel}) برای اسکن ${mode === 'quick' ? 'سریع' : 'عمیق'}...`,
+        phaseTextFa: `آماده‌سازی ${candidates.length} لوکیشن (${scopeLabel}) برای اسکن ${scanModeText}...`,
         candidates,
         winner: null,
         startedAt,
@@ -964,10 +956,16 @@ export class BenchmarkEngine {
       this.emitProgress(progress);
 
       const settings = this.storage.getSettings();
-      const targetTestCount = Math.max(
-        1,
-        mode === 'quick' ? settings.quickScanCount : settings.deepScanCount
+      const customProfile = settings.carrierProfiles[carrierId] ?? CARRIER_PRESETS[carrierId];
+      const preset = CARRIER_PRESETS[carrierId];
+      const rawProtos: ProtocolPort[] =
+        customProfile.priorityProtocols.length > 0
+          ? customProfile.priorityProtocols
+          : preset.priorityProtocols;
+      const diverseProtos = orderProtocolsForDiversity(
+        rawProtos.length > 0 ? rawProtos : [{ protocol: 'wireguard', port: 443 }]
       );
+
       const connectTimeoutMs = settings.scanConnectTimeoutSec * 1000;
       const runLockedCities = new Set(this.storage.getProLockedCities().map((c) => c.toLowerCase()));
 
@@ -978,30 +976,41 @@ export class BenchmarkEngine {
       const notes: string[] = [];
 
       let proLockedReplacements = 0;
-      const maxProReplacements = Math.max(targetTestCount, 4);
+      const maxProReplacements = Math.max(reserveQueue.length, settings.quickScanCount || 10, 10);
       let currentlyConnectedCandidateId: string | null = null;
       let stoppedByUserChoice = false;
       let preferredKeepCandidate: BenchmarkCandidateResult | null = null;
 
-      const popNextReserve = (excludeBlockedProtos: boolean): BenchmarkCandidateResult | null => {
+      const popNextReserve = (preferredBucket?: string): BenchmarkCandidateResult | null => {
         for (let idx = 0; idx < reserveQueue.length; idx++) {
           const item = reserveQueue[idx];
-          if (
-            runLockedCities.has(item.city.toLowerCase()) ||
-            runLockedCities.has(item.connectTarget.toLowerCase())
-          ) {
+          if (preferredBucket && (item.countryBucket || item.country) !== preferredBucket) {
             continue;
           }
-          if (excludeBlockedProtos && blockedProtocols.has(item.protocol)) {
+          const targetLower = item.connectTarget.toLowerCase();
+          if (runLockedCities.has(item.city.toLowerCase()) || runLockedCities.has(targetLower)) {
             continue;
           }
-          const built = this.toCandidateResult(carrierId, item, probeCount);
-          if (scheduledIds.has(built.id)) {
+          if (scheduledTargets.has(targetLower)) {
+            continue;
+          }
+          const nextUnblockedProto = blockedProtocols.has(item.protocol)
+            ? diverseProtos.find((p) => !blockedProtocols.has(p.protocol))
+            : { protocol: item.protocol, port: item.port };
+          if (!nextUnblockedProto) {
             continue;
           }
           reserveQueue.splice(idx, 1);
-          scheduledIds.add(built.id);
-          return built;
+          scheduledTargets.add(targetLower);
+          return this.toCandidateResult(
+            carrierId,
+            {
+              ...item,
+              protocol: nextUnblockedProto.protocol,
+              port: nextUnblockedProto.port,
+            },
+            probeCount
+          );
         }
         return null;
       };
@@ -1016,32 +1025,53 @@ export class BenchmarkEngine {
         citySet.add(failedCity.toLowerCase());
         protocolFailedCities.set(failedProto, citySet);
 
-        // If 2 distinct cities failed on this protocol with 0 successes, pivot remaining queued slots away from it
+        // If 2 distinct cities failed on this protocol with 0 successes, pivot ALL remaining queued
+        // locations (and reserve items) IN-PLACE to the next unblocked protocol family!
         if (citySet.size >= 2) {
           blockedProtocols.add(failedProto);
-          let replacedCount = 0;
-          for (let j = currentIdx + 1; j < candidates.length; j++) {
-            if (candidates[j].status === 'queued' && candidates[j].protocol === failedProto) {
-              const alt = popNextReserve(true);
-              if (alt) {
-                candidates[j] = alt;
-                replacedCount += 1;
-              } else {
+          const nextProto = diverseProtos.find((p) => !blockedProtocols.has(p.protocol));
+          let pivotedCount = 0;
+
+          if (nextProto) {
+            for (let j = currentIdx + 1; j < candidates.length; j++) {
+              const q = candidates[j];
+              if (q.status === 'queued' && q.protocol === failedProto) {
+                candidates[j] = {
+                  ...q,
+                  id: `${buildRecordId(carrierId, q.city, nextProto.protocol, nextProto.port)}::${q.connectTarget.toLowerCase()}`,
+                  protocol: nextProto.protocol,
+                  port: nextProto.port,
+                };
+                pivotedCount += 1;
+              }
+            }
+            for (let r = 0; r < reserveQueue.length; r++) {
+              if (reserveQueue[r].protocol === failedProto) {
+                reserveQueue[r] = {
+                  ...reserveQueue[r],
+                  protocol: nextProto.protocol,
+                  port: nextProto.port,
+                };
+              }
+            }
+          } else {
+            for (let j = currentIdx + 1; j < candidates.length; j++) {
+              if (candidates[j].status === 'queued' && candidates[j].protocol === failedProto) {
                 candidates[j].status = 'cancelled';
                 candidates[j].errorReason = `پروتکل ${failedProto} روی این اینترنت ناپایدار/مسدود تشخیص داده شد`;
               }
             }
           }
-          const note =
-            replacedCount > 0
-              ? `پروتکل ${failedProto} روی ۲ سرور متوالی ناموفق بود؛ ${replacedCount} اسلات باقی‌مانده به پروتکل‌های جایگزین منتقل شد.`
-              : `پروتکل ${failedProto} روی ۲ سرور متوالی ناموفق بود؛ ادامه با پروتکل‌های جایگزین.`;
+
+          const note = nextProto
+            ? `پروتکل ${failedProto} روی ۲ لوکیشن ناموفق بود؛ ${pivotedCount > 0 ? `${pivotedCount} لوکیشن باقی‌مانده` : 'ادامه اسکن'} به ${nextProto.protocol}:${nextProto.port} منتقل شد.`
+            : `پروتکل ${failedProto} روی ۲ لوکیشن ناموفق بود و تمام پروتکل‌های جایگزین بررسی شدند.`;
           notes.push(note);
           progress.summaryNoteFa = notes.join(' • ');
           this.diagnostics.log({
             source: 'benchmark',
             level: 'warn',
-            title: `چرخش هوشمند پروتکل (Adaptive Pivot): ${failedProto}`,
+            title: `چرخش هوشمند پروتکل (Adaptive Pivot): ${failedProto}${nextProto ? ` ← ${nextProto.protocol}:${nextProto.port}` : ''}`,
             detail: note,
           });
         }
@@ -1052,6 +1082,7 @@ export class BenchmarkEngine {
         progress.currentIndex = i;
         progress.total = candidates.length;
         const displayName = cand.nickname ? `${cand.city} (${cand.nickname})` : cand.city;
+        const candBucket = bucketByTarget.get(cand.connectTarget.toLowerCase()) || cand.country;
 
         if (this.cancelRequested) {
           for (let j = i; j < candidates.length; j++) {
@@ -1073,8 +1104,8 @@ export class BenchmarkEngine {
         ) {
           cand.status = 'pro_locked';
           cand.errorReason = 'نیازمند اشتراک Pro (رد شد)';
-          if (proLockedReplacements < maxProReplacements) {
-            const replacement = popNextReserve(true);
+          if (mode === 'quick' && proLockedReplacements < maxProReplacements) {
+            const replacement = popNextReserve(candBucket);
             if (replacement) {
               candidates.push(replacement);
               proLockedReplacements += 1;
@@ -1123,7 +1154,7 @@ export class BenchmarkEngine {
               candidates[j].status === 'queued' &&
               candidates[j].connectTarget.toLowerCase() === lockedTargetLower
             ) {
-              const inPlaceAlt = popNextReserve(true);
+              const inPlaceAlt = popNextReserve(candBucket);
               if (inPlaceAlt) {
                 candidates[j] = inPlaceAlt;
               } else {
@@ -1133,9 +1164,9 @@ export class BenchmarkEngine {
             }
           }
 
-          // Dynamically promote a reserve candidate so Quick/Deep Scan still tests the full target count
-          if (proLockedReplacements < maxProReplacements) {
-            const replacement = popNextReserve(true);
+          // In Quick Scan, promote a same-country reserve location so up to the per-country cap is still tested
+          if (mode === 'quick' && proLockedReplacements < maxProReplacements) {
+            const replacement = popNextReserve(candBucket);
             if (replacement) {
               candidates.push(replacement);
               proLockedReplacements += 1;

@@ -87,7 +87,7 @@ const INITIAL_LOCATIONS: LocationsResult = {
 
 const INITIAL_UPDATER: UpdaterStatus = {
   phase: 'idle',
-  currentVersion: '1.2.6',
+  currentVersion: '1.2.7',
   installMode: 'setup',
   repo: 'amirabbassaberi6-sys/windguide',
   hasSavedToken: false,
@@ -770,6 +770,7 @@ export default function App() {
                   carrier={carrier}
                   vpnStatus={vpnStatus}
                   locations={locations}
+                  proLockedCities={proLockedCities}
                   recommendation={recommendation}
                   benchmark={benchmark}
                   settings={settings}

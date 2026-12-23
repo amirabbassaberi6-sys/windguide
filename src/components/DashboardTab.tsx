@@ -37,7 +37,7 @@ import {
   DEFAULT_PROTOCOL_PORTS,
   formatProtocolLabel,
 } from '@shared/presets';
-import { getCountryLabelFa } from '@shared/serverCatalog';
+import { computeScanLocationPreview, getCountryLabelFa } from '@shared/serverCatalog';
 import {
   AppSettings,
   BenchmarkCandidateStatus,
@@ -58,6 +58,7 @@ interface DashboardTabProps {
   carrier: CarrierDetectionResult;
   vpnStatus: WindscribeStatus;
   locations: LocationsResult;
+  proLockedCities: string[];
   recommendation: ScoredRecommendation;
   benchmark: BenchmarkProgress | null;
   settings: AppSettings;
@@ -167,6 +168,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   carrier,
   vpnStatus,
   locations,
+  proLockedCities,
   recommendation,
   benchmark,
   settings,
@@ -240,6 +242,30 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     selectableLocations.find((l) => l.city.toLowerCase() === recommendation.city.toLowerCase()) ??
     selectableLocations[0];
   const availablePortsForCustomProto = DEFAULT_PROTOCOL_PORTS[customProto] ?? [443];
+
+  const quickPreview = useMemo(
+    () =>
+      computeScanLocationPreview(
+        locations.locations,
+        proLockedCities,
+        'quick',
+        scanCountry,
+        settings.quickScanCount
+      ),
+    [locations.locations, proLockedCities, scanCountry, settings.quickScanCount]
+  );
+
+  const deepPreview = useMemo(
+    () =>
+      computeScanLocationPreview(
+        locations.locations,
+        proLockedCities,
+        'deep',
+        scanCountry,
+        settings.quickScanCount
+      ),
+    [locations.locations, proLockedCities, scanCountry, settings.quickScanCount]
+  );
 
   const CarrierIcon = carrier.carrierId === 'other' ? Wifi : Smartphone;
 
@@ -946,7 +972,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                     : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
                 }`}
               >
-                سریع ({settings.quickScanCount})
+                سریع ({quickPreview.locationCount} لوکیشن • تا {settings.quickScanCount}/کشور)
               </button>
               <button
                 type="button"
@@ -958,7 +984,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                     : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
                 }`}
               >
-                عمیق ({settings.deepScanCount})
+                عمیق (همه • {deepPreview.locationCount} لوکیشن)
               </button>
             </div>
 
@@ -1012,8 +1038,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
             {scanMode === 'quick'
-              ? `حالت سریع (${settings.quickScanCount} سرور): گرم‌کردن تونل + ۳ تست پینگ میانه و جیتر + جایگزینی خودکار سرورهای Pro.`
-              : `حالت عمیق (${settings.deepScanCount} سرور): پوشش پروتکل‌های متنوع (WireGuard، WStunnel، Stealth)، ۴ تست پینگ + جیتر + تست سرعت دانلود واقعی و چرخش هوشمند پروتکل در صورت مسدودی.`}
+              ? `حالت سریع (${quickPreview.locationCount} لوکیشن در ${quickPreview.countryCount} کشور • سقف ${settings.quickScanCount} لوکیشن از هر کشور): گرم‌کردن تونل + ۳ تست پینگ میانه و جیتر + جایگزینی خودکار سرورهای Pro از همان کشور.`
+              : `حالت عمیق (${deepPreview.locationCount} لوکیشن — تمام لوکیشن‌های ${scanCountry === 'all' ? 'موجود' : scanCountry === 'top5' ? '۵ کشور منتخب' : getCountryLabelFa(scanCountry)}): ۴ تست پینگ + جیتر + تست سرعت دانلود واقعی و چرخش هوشمند پروتکل در صورت مسدودی.`}
           </p>
         </div>
 

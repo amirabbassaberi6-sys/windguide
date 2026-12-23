@@ -84,7 +84,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const [timeoutDraft, setTimeoutDraft] = useState(String(settings.scanConnectTimeoutSec));
   const [quickDraft, setQuickDraft] = useState(String(settings.quickScanCount));
-  const [deepDraft, setDeepDraft] = useState(String(settings.deepScanCount));
 
   const [selectedCarrier, setSelectedCarrier] = useState<CarrierId>('hamrah_aval');
   const [newCityInput, setNewCityInput] = useState('');
@@ -110,10 +109,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   useEffect(() => {
     setQuickDraft(String(settings.quickScanCount));
   }, [settings.quickScanCount]);
-
-  useEffect(() => {
-    setDeepDraft(String(settings.deepScanCount));
-  }, [settings.deepScanCount]);
 
   const activeProfile = settings.carrierProfiles[selectedCarrier];
 
@@ -769,25 +764,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <div>
               <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                تعداد اسکن سریع
+                سقف لوکیشن در هر کشور (اسکن سریع)
               </label>
               <input
                 type="number"
                 min={1}
-                max={15}
+                max={25}
                 value={quickDraft}
                 onChange={(e) => {
                   const v = e.target.value;
                   setQuickDraft(v);
                   const num = Number.parseInt(v, 10);
-                  if (num >= 1 && num <= 15 && String(num) === v.trim()) {
+                  if (num >= 1 && num <= 25 && String(num) === v.trim()) {
                     void onUpdateSettings({ quickScanCount: num });
                   }
                 }}
-                onBlur={() => commitScanNumber('quickScanCount', quickDraft, 1, 15, setQuickDraft)}
+                onBlur={() => commitScanNumber('quickScanCount', quickDraft, 1, 25, setQuickDraft)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
-                    commitScanNumber('quickScanCount', quickDraft, 1, 15, setQuickDraft);
+                    commitScanNumber('quickScanCount', quickDraft, 1, 25, setQuickDraft);
                   }
                 }}
                 className="fluent-input w-full font-mono-ltr text-center text-xs"
@@ -796,35 +791,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <div>
               <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                تعداد اسکن عمیق
+                محدوده اسکن عمیق
               </label>
-              <input
-                type="number"
-                min={2}
-                max={30}
-                value={deepDraft}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setDeepDraft(v);
-                  const num = Number.parseInt(v, 10);
-                  if (num >= 2 && num <= 30 && String(num) === v.trim()) {
-                    void onUpdateSettings({ deepScanCount: num });
-                  }
-                }}
-                onBlur={() => commitScanNumber('deepScanCount', deepDraft, 2, 30, setDeepDraft)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    commitScanNumber('deepScanCount', deepDraft, 2, 30, setDeepDraft);
-                  }
-                }}
-                className="fluent-input w-full font-mono-ltr text-center text-xs"
-              />
+              <div className="fluent-input w-full text-center text-xs font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30">
+                تمام لوکیشن‌های کشور
+              </div>
             </div>
           </div>
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-            برای هر کاندیدا ابتدا قطع اتصال کامل تایید می‌شود و سپس ۳ تست واقعی HTTP 204 از داخل تونل
-            اجرا می‌گردد.
+            در <strong>اسکن سریع</strong> از هر کشور حداکثر تا سقف بالا (پیش‌فرض ۱۰ لوکیشن) تست
+            می‌شود و در <strong>اسکن عمیق</strong> تمام لوکیشن‌های آن کشور بررسی می‌شوند. پس از
+            تایید هر آی‌پی سالم و پایدار، اسکن متوقف شده و ادامه آن از شما پرسیده می‌شود.
           </p>
         </div>
       </section>

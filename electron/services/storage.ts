@@ -13,7 +13,7 @@ import {
   WindscribeProtocol,
 } from '../../shared/types';
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 export function normalizeCarrierId(raw: unknown): CarrierId | null {
   if (typeof raw !== 'string') return null;
@@ -96,7 +96,11 @@ function createInitialState(): PersistedState {
   };
 }
 
-function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSettings {
+function mergeSettings(
+  raw?: Partial<AppSettings>,
+  migrateFromV1 = false,
+  migrateQuickCap = false
+): AppSettings {
   const defaults = createDefaultSettings();
   if (!raw || typeof raw !== 'object') return defaults;
 
@@ -195,8 +199,10 @@ function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSe
         ? raw.scanConnectTimeoutSec
         : defaults.scanConnectTimeoutSec,
     quickScanCount:
-      typeof raw.quickScanCount === 'number' && raw.quickScanCount >= 1 && raw.quickScanCount <= 15
-        ? raw.quickScanCount
+      typeof raw.quickScanCount === 'number' && raw.quickScanCount >= 1 && raw.quickScanCount <= 25
+        ? migrateQuickCap && raw.quickScanCount === 3
+          ? 10
+          : raw.quickScanCount
         : defaults.quickScanCount,
     deepScanCount:
       typeof raw.deepScanCount === 'number' && raw.deepScanCount >= 1 && raw.deepScanCount <= 30
@@ -378,7 +384,7 @@ export class AtomicJsonStorage {
 
       this.state = {
         schemaVersion: SCHEMA_VERSION,
-        settings: mergeSettings(parsed.settings, isV1Upgrade),
+        settings: mergeSettings(parsed.settings, isV1Upgrade, fromVersion < 4),
         history: hydratedHistory,
         proLockedCities: Array.isArray(parsed.proLockedCities)
           ? Array.from(new Set(parsed.proLockedCities.filter((x): x is string => typeof x === 'string')))

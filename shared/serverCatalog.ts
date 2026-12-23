@@ -217,3 +217,66 @@ export function getFallbackWindscribeLocations(): WindscribeLocation[] {
     };
   });
 }
+
+/**
+ * Returns a normalized country bucket key so sub-regions like "US East", "US Central",
+ * and "US West" all group together under "us" (and regional suffixes are stripped for others).
+ */
+export function getCountryBucketKey(
+  loc: Pick<WindscribeLocation, 'country' | 'region' | 'city'>
+): string {
+  if (loc.country !== 'other') {
+    return loc.country;
+  }
+  const regionClean = (loc.region || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\b(east|west|north|south|central|southeast|southwest|northeast|northwest)\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return regionClean || loc.city.trim().toLowerCase() || 'other';
+}
+
+/**
+ * Computes the exact count of unique testable locations and countries that Quick Scan
+ * (capped per country) or Deep Scan (all locations) will schedule for a given scope.
+ */
+export function computeScanLocationPreview(
+  locations: WindscribeLocation[],
+  proLockedCities: string[],
+  mode: 'quick' | 'deep',
+  countryScope: CountryFilterId,
+  perCountryQuickCap: number
+): { locationCount: number; countryCount: number } {
+  const lockedSet = new Set(proLockedCities.map((c) => c.toLowerCase()));
+  const seenTargets = new Set<string>();
+  const countByBucket = new Map<string, number>();
+
+  for (const loc of locations) {
+    if (loc.isDisabled) continue;
+    if (
+      lockedSet.has(loc.city.toLowerCase()) ||
+      lockedSet.has(loc.connectTarget.toLowerCase())
+    ) {
+      continue;
+    }
+    if (!matchesCountryFilter(loc.country, countryScope)) continue;
+    const targetKey = loc.connectTarget.toLowerCase();
+    if (seenTargets.has(targetKey)) continue;
+    seenTargets.add(targetKey);
+
+    const bucket = getCountryBucketKey(loc);
+    countByBucket.set(bucket, (countByBucket.get(bucket) ?? 0) + 1);
+  }
+
+  let locationCount = 0;
+  const cap = Math.max(1, perCountryQuickCap);
+  for (const cnt of countByBucket.values()) {
+    locationCount += mode === 'quick' ? Math.min(cnt, cap) : cnt;
+  }
+
+  return {
+    locationCount,
+    countryCount: countByBucket.size,
+  };
+}
