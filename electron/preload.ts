@@ -1,0 +1,74 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  AppSettings,
+  BenchmarkMode,
+  BenchmarkProgress,
+  CarrierDetectionResult,
+  CarrierId,
+  DiagnosticLogEntry,
+  ScoredRecommendation,
+  ServerHistoryRecord,
+  TunnelProbeResult,
+  WindGuideApi,
+  WindscribeProtocol,
+  WindscribeStatus,
+} from '../shared/types';
+
+function createSubscription<T>(channel: string, cb: (payload: T) => void): () => void {
+  const handler = (_event: Electron.IpcRendererEvent, payload: T) => cb(payload);
+  ipcRenderer.on(channel, handler);
+  return () => {
+    ipcRenderer.removeListener(channel, handler);
+  };
+}
+
+const windGuideApi: WindGuideApi = {
+  bootstrap: () => ipcRenderer.invoke('app:bootstrap'),
+  detectCarrier: (force?: boolean) => ipcRenderer.invoke('carrier:detect', Boolean(force)),
+  setManualCarrier: (carrierId: CarrierId | null) =>
+    ipcRenderer.invoke('carrier:set-manual', carrierId),
+  getStatus: () => ipcRenderer.invoke('vpn:status'),
+  getLocations: (force?: boolean) => ipcRenderer.invoke('vpn:locations', Boolean(force)),
+  getPorts: (protocol: WindscribeProtocol) => ipcRenderer.invoke('vpn:ports', protocol),
+  connect: (city: string, protocol: WindscribeProtocol, port: number) =>
+    ipcRenderer.invoke('vpn:connect', { city, protocol, port }),
+  disconnect: () => ipcRenderer.invoke('vpn:disconnect'),
+  rotateIp: () => ipcRenderer.invoke('vpn:ip-rotate'),
+  favoriteIp: () => ipcRenderer.invoke('vpn:ip-fav'),
+  probeTunnel: () => ipcRenderer.invoke('vpn:probe-tunnel'),
+  startBenchmark: (mode: BenchmarkMode) => ipcRenderer.invoke('benchmark:start', mode),
+  cancelBenchmark: () => ipcRenderer.invoke('benchmark:cancel'),
+  submitFeedback: (payload) => ipcRenderer.invoke('history:feedback', payload),
+  getRecommendation: (carrierId?: CarrierId) =>
+    ipcRenderer.invoke('recommendation:get', carrierId),
+  updateSettings: (partial: Partial<AppSettings>) => ipcRenderer.invoke('settings:update', partial),
+  pickCliPath: () => ipcRenderer.invoke('settings:pick-cli-path'),
+  testCliConnection: (customPath?: string) => ipcRenderer.invoke('settings:test-cli', customPath),
+  clearProLockedCities: () => ipcRenderer.invoke('history:clear-pro-locked'),
+  deleteHistoryRecord: (id: string) => ipcRenderer.invoke('history:delete', id),
+  exportHistory: () => ipcRenderer.invoke('history:export'),
+  importHistory: () => ipcRenderer.invoke('history:import'),
+  resetHistory: () => ipcRenderer.invoke('history:reset'),
+  clearLogs: () => ipcRenderer.invoke('diagnostics:clear'),
+  windowAction: (action) => ipcRenderer.invoke('window:action', action),
+
+  onCarrierUpdated: (cb: (carrier: CarrierDetectionResult) => void) =>
+    createSubscription('event:carrier-updated', cb),
+  onStatusUpdated: (cb: (status: WindscribeStatus) => void) =>
+    createSubscription('event:status-updated', cb),
+  onBenchmarkProgress: (cb: (progress: BenchmarkProgress) => void) =>
+    createSubscription('event:benchmark-progress', cb),
+  onLogAppended: (cb: (entry: DiagnosticLogEntry) => void) =>
+    createSubscription('event:log-appended', cb),
+  onHistoryUpdated: (
+    cb: (payload: {
+      history: ServerHistoryRecord[];
+      recommendation: ScoredRecommendation;
+      proLockedCities: string[];
+    }) => void
+  ) => createSubscription('event:history-updated', cb),
+  onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult) => void) =>
+    createSubscription('event:tunnel-probe-updated', cb),
+};
+
+contextBridge.exposeInMainWorld('windGuide', windGuideApi);

@@ -1,0 +1,104 @@
+# WindGuide — دستیار هوشمند Windscribe VPN برای ویندوز ۱۱
+
+<div dir="rtl">
+
+**WindGuide** یک برنامه دسکتاپ سبک، مدرن و شخصی برای **Windows 11** است که به‌عنوان دستیار هوشمند کنار نسخه رسمی **Windscribe Desktop** کار می‌کند. این برنامه بدون هیچ داده ساختگی یا ماک، به‌صورت واقعی اپراتور سیم‌کارت یا اینترنت متصل‌شده به لپ‌تاپ شما را تشخیص می‌دهد، بهترین سرور، پروتکل، پورت و تنظیمات ضدفیلترینگ (AmneziaWG و Circumvent Censorship) را پیشنهاد می‌دهد، با یک کلیک از طریق `windscribe-cli.exe` اسکن واقعی تونل انجام می‌دهد و در طول زمان یاد می‌گیرد کدام سرورها روی هر اپراتور پایدارتر هستند.
+
+### ویژگی‌های کلیدی
+- **تشخیص هوشمند اپراتورهای ایران (مقاوم در برابر CGNAT):**
+  - پایش خودکار تغییر آداپتورهای شبکه (`os.networkInterfaces`) هر ۴ ثانیه (تشخیص جابه‌جایی هات‌اسپات، USB Tethering، مودم و وای‌فای)
+  - زنجیره ۵ سرویس‌دهنده IP با تایم‌اوت ۴ ثانیه، عبور خودکار از خطای `429`/`403` و کش حافظه برای هر آداپتور
+  - محافظ اتصال فعال VPN (جلوگیری از تشخیص اشتباه IP خروجی VPN به‌جای اپراتور سیم‌کارت)
+  - شناسایی خودکار **همراه اول (`AS197207`)**، **ایرانسل (`AS44244`)**، **رایتل (`AS57218`)**، **سامانتل (`AS209596`)** و اینترنت ثابت + دکمه‌های تغییر سریع دستی (مناسب رومینگ ملی سامانتل)
+- **کنترل واقعی و امن `windscribe-cli.exe`:**
+  - اجرای امن تنها با `execFile` و `windowsHide: true` (بدون باز شدن پنجره سیاه CMD)
+  - صف سخت‌گیرانه FIFO با تلاش مجدد خودکار هنگام اشغال بودن CLI
+  - پشتیبانی از `status` (از جمله حالت `*Connected`)، `locations`، `ports`، `connect`، `disconnect`، `ip rotate` و `ip fav`
+- **اسکن هوشمند و یادگیری شخصی:**
+  - اسکن سریع (۳ کاندیدا) و عمیق (۶ کاندیدا) با قطع اتصال تاییدشده پیش از هر تست
+  - تست واقعی عبور ترافیک اینترنت از داخل تونل با ۳ درخواست `HTTP 204` (شناسایی تونل‌های Blackhole)
+  - امتیاز پایداری شفاف (`0–100`) مبتنی بر نرخ موفقیت، پینگ واقعی، تازگی و بازخورد 👍 / 👎 کاربر
+  - ذخیره اتمیک JSON بدون هیچ وابستگی بومی C++ (بدون نیاز به Visual C++ Build Tools)
+- **طراحی ۱۰۰٪ آفلاین و منطبق بر Windows 11 Fluent:**
+  - فونت فارسی `@fontsource/vazirmatn` کاملاً داخل باندل برنامه (بدون وابستگی به CDN)
+  - حالت تیره (Obsidian) و روشن (Fluent Light)، پنجره بدون کادر اختصاصی و آیکون System Tray زنده
+
+### پیش‌نیازها (Windows 11)
+1. **Node.js 20+** (توصیه: Node.js 22 LTS)
+2. نصب بودن **Windscribe Desktop** (نسخه جدید با پشتیبانی کامل `windscribe-cli.exe`) و ورود به حساب کاربری در آن
+
+### اجرای محیط توسعه (Development)
+```powershell
+npm install
+npm run dev
+```
+
+### ساخت فایل نصبی و پرتابل ویندوز ۱۱ (Build `.exe`)
+```powershell
+npm run build:win
+```
+خروجی در پوشه `release/` ساخته می‌شود و شامل هر دو فایل زیر است:
+- **فایل نصبی (NSIS Installer):** `WindGuide-1.0.0-x64-nsis.exe`
+- **نسخه پرتابل (Portable):** `WindGuide-1.0.0-x64-portable.exe`
+
+</div>
+
+---
+
+## English Quick Guide
+
+**WindGuide** is a lightweight, personal **Windows 11** desktop companion and real CLI controller for the official **Windscribe VPN** app, tailored for Iranian mobile carriers (Hamrah Aval, SamanTel, Irancell, Rightel) and fixed ISPs.
+
+### Technical Highlights
+- **100% Real Execution:** Zero mocked pings, IPs, or statuses. Every check runs live against `windscribe-cli.exe`, a 5-provider CGNAT-safe IP/ASN chain, and real Node.js `HTTP 204` end-to-end tunnel verification probes.
+- **Zero Native C++ Modules:** Uses Node's built-in `fs/promises` atomic JSON persistence (`.tmp` write + `rename()`) inside `app.getPath('userData')` — no `node-gyp` or Visual Studio Build Tools needed on Windows.
+- **100% Offline Bundled Assets:** Persian UI font (`@fontsource/vazirmatn`) is bundled locally into the Vite build with system monospace (`Cascadia Code`, `Consolas`) for IPs, ASNs, ports, and CLI diagnostics.
+- **Strict Electron Security:** `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, and typed `preload.ts` (`window.windGuide`).
+
+### Commands
+```bash
+# Install dependencies
+npm install
+
+# Run in development mode (Vite + TypeScript watch + Electron)
+npm run dev
+
+# Typecheck all TypeScript (renderer + Electron main/preload + shared)
+npx tsc --noEmit
+
+# Production build (Electron JS + Vite bundle)
+npm run build
+
+# Package Windows 11 NSIS installer (.exe) and Portable (.exe)
+npm run build:win
+```
+
+### Project Structure
+```text
+windguide/
+├── electron/
+│   ├── main.ts                      # Frameless BrowserWindow, System Tray, IPC handlers
+│   ├── preload.ts                   # Sandbox-safe typed window.windGuide bridge
+│   └── services/
+│       ├── storage.ts               # Zero-dep atomic JSON persistence
+│       ├── diagnostics.ts           # Real-time CLI/API/probe ring-buffer logger
+│       ├── carrierDetector.ts       # 4s interface poller, VPN guard, 5-API CGNAT fallback
+│       ├── windscribeCli.ts         # execFile(windowsHide:true) + FIFO queue + parsers
+│       └── benchmarkEngine.ts       # Disconnect-verified state machine + real 204 probes
+├── shared/
+│   ├── types.ts                     # Shared domain types & IPC API contract
+│   ├── presets.ts                   # Iranian carrier profiles & AmneziaWG GUI checklists
+│   └── scoring.ts                   # Transparent 0-100 stability scoring engine
+├── src/
+│   ├── App.tsx                      # Root shell, 4-tab nav, IPC subscriptions
+│   └── components/
+│       ├── Titlebar.tsx             # Custom frameless Windows 11 titlebar
+│       ├── DashboardTab.tsx         # Hero status cards, #1 recommendation, Smart Scan, GUI checklist
+│       ├── RankingsTab.tsx          # Carrier-filtered history, stability scores, 1-click connect
+│       ├── DiagnosticsTab.tsx       # Live terminal logs with copy/filter/search
+│       ├── SettingsTab.tsx          # CLI picker & test, scan settings, editable carrier profiles, JSON backup
+│       └── ToastStack.tsx           # Fluent toast notifications
+└── build/
+    ├── icon.png                     # High-res app & tray icon
+    └── icon.ico                     # Multi-resolution Windows 11 executable icon
+```

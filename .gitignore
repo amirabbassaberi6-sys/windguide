@@ -1,0 +1,8 @@
+node_modules/
+package-lock.json
+dist/
+dist-electron/
+release/
+*.log
+.DS_Store
+Thumbs.db

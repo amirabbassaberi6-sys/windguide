@@ -1,0 +1,70 @@
+name: Build & Release Windows 11
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          npx esbuild --version || node node_modules/esbuild/install.js
+
+      - name: Typecheck
+        shell: bash
+        run: npx tsc --noEmit
+
+      - name: Build Windows 11 NSIS Installer & Portable EXE
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run build:win
+
+      - name: Verify built executables
+        shell: bash
+        run: ls -lh release/*.exe
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WindGuide-Windows11-x64
+          path: release/*.exe
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag || 'v1.0.0' }}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/*.exe --clobber
+          else
+            gh release create "$TAG" release/*.exe \
+              --title "WindGuide $TAG (Windows 11)" \
+              --notes "نسخه رسمی ویندوز ۱۱ برنامه WindGuide شامل فایل نصبی (NSIS Installer) و نسخه پرتابل بدون نیاز به نصب (Portable EXE)."
+          fi

@@ -1,0 +1,602 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  BarChart3,
+  LayoutDashboard,
+  Loader2,
+  Settings,
+  Terminal,
+} from 'lucide-react';
+import { createDefaultSettings } from '@shared/presets';
+import { getBestRecommendationForCarrier } from '@shared/scoring';
+import {
+  AppSettings,
+  BenchmarkMode,
+  BenchmarkProgress,
+  CarrierDetectionResult,
+  CarrierId,
+  DiagnosticLogEntry,
+  LocationsResult,
+  ScoredRecommendation,
+  ServerHistoryRecord,
+  TunnelProbeResult,
+  WindscribeProtocol,
+  WindscribeStatus,
+} from '@shared/types';
+import { DashboardTab } from './components/DashboardTab';
+import { DiagnosticsTab } from './components/DiagnosticsTab';
+import { RankingsTab } from './components/RankingsTab';
+import { SettingsTab } from './components/SettingsTab';
+import { Titlebar } from './components/Titlebar';
+import { ToastItem, ToastStack } from './components/ToastStack';
+
+type NavTab = 'dashboard' | 'rankings' | 'diagnostics' | 'settings';
+
+const INITIAL_CARRIER: CarrierDetectionResult = {
+  carrierId: 'other',
+  autoDetectedCarrierId: 'other',
+  isManualOverride: false,
+  carrierNameFa: 'در حال تشخیص...',
+  isp: '',
+  org: '',
+  asn: '',
+  publicIp: '',
+  countryCode: '',
+  providerUsed: '',
+  fingerprint: '',
+  detectedAt: '',
+  vpnGuardActive: false,
+};
+
+const INITIAL_STATUS: WindscribeStatus = {
+  cliInstalled: false,
+  cliPath: '',
+  loggedIn: false,
+  state: 'unknown',
+  locationRaw: '',
+  city: '',
+  nickname: '',
+  protocol: '',
+  port: null,
+  assignedIp: '',
+  firewallState: '',
+  dataUsage: '',
+  unverifiedTunnel: false,
+  networkDisruptionWarning: false,
+  rawOutput: '',
+  checkedAt: '',
+  issue: 'none',
+  issueMessageFa: '',
+};
+
+const INITIAL_LOCATIONS: LocationsResult = {
+  locations: [],
+  cities: [],
+  supported: false,
+  fetchedAt: '',
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [bridgeMissing, setBridgeMissing] = useState(false);
+
+  const [settings, setSettings] = useState<AppSettings>(() => createDefaultSettings());
+  const [carrier, setCarrier] = useState<CarrierDetectionResult>(INITIAL_CARRIER);
+  const [vpnStatus, setVpnStatus] = useState<WindscribeStatus>(INITIAL_STATUS);
+  const [locations, setLocations] = useState<LocationsResult>(INITIAL_LOCATIONS);
+  const [history, setHistory] = useState<ServerHistoryRecord[]>([]);
+  const [proLockedCities, setProLockedCities] = useState<string[]>([]);
+  const [recommendation, setRecommendation] = useState<ScoredRecommendation>(() =>
+    getBestRecommendationForCarrier('other', [], createDefaultSettings(), [])
+  );
+  const [benchmark, setBenchmark] = useState<BenchmarkProgress | null>(null);
+  const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
+  const [lastTunnelProbe, setLastTunnelProbe] = useState<TunnelProbeResult | null>(null);
+
+  const [detectingCarrier, setDetectingCarrier] = useState(false);
+  const [connectingAction, setConnectingAction] = useState(false);
+  const [probingTunnel, setProbingTunnel] = useState(false);
+  const [ipActionBusy, setIpActionBusy] = useState<'rotate' | 'fav' | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const pushToast = useCallback((type: ToastItem['type'], message: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Sync Tailwind dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (settings.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [settings.theme]);
+
+  // Bootstrap and subscribe to main process IPC push events
+  useEffect(() => {
+    if (!window.windGuide) {
+      setBridgeMissing(true);
+      setBootstrapping(false);
+      return;
+    }
+
+    let mounted = true;
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      window.windGuide.onCarrierUpdated((nextCarrier) => {
+        if (mounted) setCarrier(nextCarrier);
+      }),
+      window.windGuide.onStatusUpdated((nextStatus) => {
+        if (mounted) setVpnStatus(nextStatus);
+      }),
+      window.windGuide.onBenchmarkProgress((progress) => {
+        if (mounted) setBenchmark(progress);
+      }),
+      window.windGuide.onLogAppended((entry) => {
+        if (mounted) {
+          setLogs((prev) => [...prev.slice(-349), entry]);
+        }
+      }),
+      window.windGuide.onHistoryUpdated((payload) => {
+        if (mounted) {
+          setHistory(payload.history);
+          setRecommendation(payload.recommendation);
+          setProLockedCities(payload.proLockedCities);
+        }
+      }),
+      window.windGuide.onTunnelProbeUpdated((probe) => {
+        if (mounted) setLastTunnelProbe(probe);
+      })
+    );
+
+    void window.windGuide
+      .bootstrap()
+      .then((data) => {
+        if (!mounted) return;
+        setSettings(data.settings);
+        setCarrier(data.carrier);
+        setVpnStatus(data.vpnStatus);
+        setLocations(data.locations);
+        setHistory(data.history);
+        setProLockedCities(data.proLockedCities);
+        setRecommendation(data.recommendation);
+        setBenchmark(data.benchmark);
+        setLogs(data.logs);
+        setLastTunnelProbe(data.lastTunnelProbe);
+      })
+      .catch((err) => {
+        if (mounted) {
+          pushToast('error', `خطا در راه‌اندازی اولیه: ${(err as Error).message}`);
+        }
+      })
+      .finally(() => {
+        if (mounted) setBootstrapping(false);
+      });
+
+    return () => {
+      mounted = false;
+      unsubs.forEach((fn) => fn());
+    };
+  }, [pushToast]);
+
+  const handleUpdateSettings = useCallback(
+    async (partial: Partial<AppSettings>) => {
+      if (!window.windGuide) return;
+      const updated = await window.windGuide.updateSettings(partial);
+      setSettings(updated);
+    },
+    []
+  );
+
+  const handleToggleTheme = useCallback(() => {
+    void handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' });
+  }, [handleUpdateSettings, settings.theme]);
+
+  const handleRedetectCarrier = useCallback(async () => {
+    if (!window.windGuide) return;
+    setDetectingCarrier(true);
+    try {
+      const next = await window.windGuide.detectCarrier(true);
+      setCarrier(next);
+      if (next.vpnGuardActive) {
+        pushToast('info', 'VPN متصل است؛ برای تشخیص دقیق اپراتور ابتدا VPN را قطع کنید.');
+      } else if (next.error) {
+        pushToast('warn', next.error);
+      } else {
+        pushToast('success', `شبکه شناسایی شد: ${next.carrierNameFa}`);
+      }
+    } finally {
+      setDetectingCarrier(false);
+    }
+  }, [pushToast]);
+
+  const handleSelectManualCarrier = useCallback(
+    async (carrierId: CarrierId | null) => {
+      if (!window.windGuide) return;
+      const next = await window.windGuide.setManualCarrier(carrierId);
+      setCarrier(next);
+      const rec = await window.windGuide.getRecommendation(next.carrierId);
+      setRecommendation(rec);
+    },
+    []
+  );
+
+  const handleConnect = useCallback(
+    async (city: string, protocol: WindscribeProtocol, port: number) => {
+      if (!window.windGuide) return;
+      setConnectingAction(true);
+      setActiveTab('dashboard');
+      try {
+        const res = await window.windGuide.connect(city, protocol, port);
+        setVpnStatus(res.status);
+        if (res.tunnelProbe) setLastTunnelProbe(res.tunnelProbe);
+        if (res.ok) {
+          pushToast(
+            'success',
+            `متصل به ${city} (${protocol}:${port})${res.tunnelProbe?.avgLatencyMs ? ` — پینگ ${res.tunnelProbe.avgLatencyMs}ms` : ''}`
+          );
+        } else if (res.proLocked) {
+          pushToast('warn', res.errorFa || `سرور ${city} نیازمند اشتراک Pro است.`);
+        } else {
+          pushToast('error', res.errorFa || `اتصال به ${city} ناموفق بود.`);
+        }
+      } finally {
+        setConnectingAction(false);
+      }
+    },
+    [pushToast]
+  );
+
+  const handleDisconnect = useCallback(async () => {
+    if (!window.windGuide) return;
+    setConnectingAction(true);
+    try {
+      const st = await window.windGuide.disconnect();
+      setVpnStatus(st);
+      setLastTunnelProbe(null);
+      pushToast('info', 'اتصال Windscribe VPN قطع شد.');
+    } finally {
+      setConnectingAction(false);
+    }
+  }, [pushToast]);
+
+  const handleStartBenchmark = useCallback(
+    async (mode: BenchmarkMode) => {
+      if (!window.windGuide) return;
+      pushToast('info', `اسکن هوشمند (${mode === 'quick' ? 'سریع' : 'عمیق'}) آغاز شد...`);
+      const finalProgress = await window.windGuide.startBenchmark(mode);
+      setBenchmark(finalProgress);
+      if (finalProgress.winner) {
+        pushToast(
+          'success',
+          `بهترین سرور یافت شد: ${finalProgress.winner.city} (${finalProgress.winner.avgLatencyMs}ms)`
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleCancelBenchmark = useCallback(async () => {
+    if (!window.windGuide) return;
+    await window.windGuide.cancelBenchmark();
+  }, []);
+
+  const handleProbeTunnel = useCallback(async () => {
+    if (!window.windGuide) return;
+    setProbingTunnel(true);
+    try {
+      const probe = await window.windGuide.probeTunnel();
+      setLastTunnelProbe(probe);
+      if (probe.ok) {
+        pushToast('success', `عبور ترافیک تایید شد — میانگین پینگ: ${probe.avgLatencyMs}ms`);
+      } else {
+        pushToast('error', 'تست عبور ترافیک ناموفق بود (احتمال قطعی تونل).');
+      }
+    } finally {
+      setProbingTunnel(false);
+    }
+  }, [pushToast]);
+
+  const handleRotateIp = useCallback(async () => {
+    if (!window.windGuide) return;
+    setIpActionBusy('rotate');
+    try {
+      const res = await window.windGuide.rotateIp();
+      if (res.status === 'ok') {
+        pushToast('success', res.messageFa);
+      } else if (res.status === 'already_in_progress') {
+        pushToast('info', res.messageFa);
+      } else if (res.status === 'pro_required') {
+        pushToast('warn', res.messageFa);
+      } else {
+        pushToast('error', res.messageFa);
+      }
+    } finally {
+      setIpActionBusy(null);
+    }
+  }, [pushToast]);
+
+  const handleFavoriteIp = useCallback(async () => {
+    if (!window.windGuide) return;
+    setIpActionBusy('fav');
+    try {
+      const res = await window.windGuide.favoriteIp();
+      if (res.status === 'ok') {
+        pushToast('success', res.messageFa);
+      } else if (res.status === 'pro_required') {
+        pushToast('warn', res.messageFa);
+      } else {
+        pushToast('error', res.messageFa);
+      }
+    } finally {
+      setIpActionBusy(null);
+    }
+  }, [pushToast]);
+
+  const handleSubmitFeedback = useCallback(
+    async (positive: boolean) => {
+      if (!window.windGuide) return;
+      const city = vpnStatus.city || recommendation.city;
+      const protocol = (
+        ['wireguard', 'ikev2', 'udp', 'tcp', 'stealth', 'wstunnel'].includes(
+          vpnStatus.protocol.toLowerCase()
+        )
+          ? vpnStatus.protocol.toLowerCase()
+          : recommendation.protocol
+      ) as WindscribeProtocol;
+      const port = vpnStatus.port ?? recommendation.port;
+
+      const res = await window.windGuide.submitFeedback({
+        carrierId: carrier.carrierId,
+        city,
+        protocol,
+        port,
+        assignedIp: vpnStatus.assignedIp,
+        positive,
+      });
+      setHistory(res.history);
+      setRecommendation(res.recommendation);
+      pushToast(
+        positive ? 'success' : 'info',
+        positive
+          ? `بازخورد مثبت برای ${city} ثبت شد و امتیاز پایداری ارتقا یافت.`
+          : `بازخورد منفی برای ${city} ثبت شد تا در اولویت‌بندی بعدی لحاظ شود.`
+      );
+    },
+    [carrier.carrierId, pushToast, recommendation, vpnStatus]
+  );
+
+  const handleToggleGuiTip = useCallback(
+    (tipKey: string, checked: boolean) => {
+      void handleUpdateSettings({
+        checkedGuiTips: {
+          ...settings.checkedGuiTips,
+          [tipKey]: checked,
+        },
+      });
+    },
+    [handleUpdateSettings, settings.checkedGuiTips]
+  );
+
+  const handleCopyText = useCallback(
+    (text: string, label: string) => {
+      void navigator.clipboard.writeText(text).then(
+        () => pushToast('success', `${label} در حافظه کپی شد.`),
+        () => pushToast('error', 'امکان کپی در کلیپ‌بورد وجود نداشت.')
+      );
+    },
+    [pushToast]
+  );
+
+  const handleDeleteRecord = useCallback(
+    async (id: string) => {
+      if (!window.windGuide) return;
+      const next = await window.windGuide.deleteHistoryRecord(id);
+      setHistory(next);
+      pushToast('info', 'رکورد از تاریخچه حذف شد.');
+    },
+    [pushToast]
+  );
+
+  const handleClearProLocked = useCallback(async () => {
+    if (!window.windGuide) return;
+    const next = await window.windGuide.clearProLockedCities();
+    setProLockedCities(next);
+    pushToast('info', 'لیست سرورهای Pro قفل‌شده پاکسازی شد.');
+  }, [pushToast]);
+
+  const handleExportHistory = useCallback(async () => {
+    if (!window.windGuide) return;
+    const res = await window.windGuide.exportHistory();
+    pushToast(res.ok ? 'success' : 'warn', res.messageFa);
+  }, [pushToast]);
+
+  const handleImportHistory = useCallback(async () => {
+    if (!window.windGuide) return;
+    const res = await window.windGuide.importHistory();
+    if (res.ok && res.history) {
+      setHistory(res.history);
+    }
+    pushToast(res.ok ? 'success' : 'error', res.messageFa);
+  }, [pushToast]);
+
+  const handleResetHistory = useCallback(async () => {
+    if (!window.windGuide) return;
+    const next = await window.windGuide.resetHistory();
+    setHistory(next);
+    setProLockedCities([]);
+    pushToast('info', 'تمام تاریخچه شخصی بازنشانی شد.');
+  }, [pushToast]);
+
+  const handleClearLogs = useCallback(async () => {
+    if (!window.windGuide) return;
+    await window.windGuide.clearLogs();
+    setLogs([]);
+  }, []);
+
+  const navItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    badge?: number;
+  }> = [
+    { id: 'dashboard', label: 'داشبورد هوشمند', icon: LayoutDashboard },
+    { id: 'rankings', label: 'رتبه‌بندی و تاریخچه', icon: BarChart3, badge: history.length },
+    { id: 'diagnostics', label: 'لاگ زنده', icon: Terminal, badge: logs.length },
+    { id: 'settings', label: 'تنظیمات', icon: Settings },
+  ];
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#F8FAFC] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 overflow-hidden">
+      <Titlebar
+        theme={settings.theme}
+        onToggleTheme={handleToggleTheme}
+        carrier={carrier}
+        vpnStatus={vpnStatus}
+        benchmarkActive={Boolean(benchmark?.active)}
+        onWindowAction={(action) => void window.windGuide?.windowAction(action)}
+      />
+
+      {/* Focused 4-Tab Navigation Bar */}
+      <nav
+        aria-label="ناوبری اصلی"
+        className="shrink-0 border-b border-slate-200 dark:border-[#1F2937] bg-white/80 dark:bg-[#0D1526]/90 px-4 py-2"
+      >
+        <div className="max-w-6xl mx-auto flex items-center gap-1.5 overflow-x-auto">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                id={`nav-tab-${item.id}`}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-all shrink-0 ${
+                  active
+                    ? 'bg-[#2563EB] text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#162033] dark:hover:text-slate-100'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{item.label}</span>
+                {typeof item.badge === 'number' && item.badge > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono-ltr ${
+                      active
+                        ? 'bg-white/20 text-white'
+                        : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-300'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Main Content Area */}
+      <main className="flex-1 overflow-y-auto px-4 pt-4">
+        <div className="max-w-6xl mx-auto h-full">
+          {bootstrapping ? (
+            <div className="h-full flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400">
+              <Loader2 className="w-7 h-7 animate-spin text-[#2563EB]" />
+              <p className="text-xs font-medium">در حال بررسی وضعیت Windscribe CLI و تشخیص شبکه...</p>
+            </div>
+          ) : bridgeMissing ? (
+            <div className="fluent-card p-6 max-w-lg mx-auto mt-12 text-center space-y-2">
+              <h2 className="text-sm font-bold text-rose-600 dark:text-rose-400">
+                محیط اجرایی Electron در دسترس نیست
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                WindGuide یک برنامه دسکتاپ Windows 11 است و برای ارتباط مستقیم با{' '}
+                <code className="font-mono-ltr">windscribe-cli.exe</code> باید از طریق Electron اجرا
+                شود (<code className="font-mono-ltr">npm run dev</code>).
+              </p>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'dashboard' && (
+                <DashboardTab
+                  carrier={carrier}
+                  vpnStatus={vpnStatus}
+                  locations={locations}
+                  recommendation={recommendation}
+                  benchmark={benchmark}
+                  settings={settings}
+                  lastTunnelProbe={lastTunnelProbe}
+                  detectingCarrier={detectingCarrier}
+                  connectingAction={connectingAction}
+                  probingTunnel={probingTunnel}
+                  ipActionBusy={ipActionBusy}
+                  onRedetectCarrier={() => void handleRedetectCarrier()}
+                  onSelectManualCarrier={(cid) => void handleSelectManualCarrier(cid)}
+                  onConnect={(city, proto, port) => void handleConnect(city, proto, port)}
+                  onDisconnect={() => void handleDisconnect()}
+                  onStartBenchmark={(mode) => void handleStartBenchmark(mode)}
+                  onCancelBenchmark={() => void handleCancelBenchmark()}
+                  onProbeTunnel={() => void handleProbeTunnel()}
+                  onRotateIp={() => void handleRotateIp()}
+                  onFavoriteIp={() => void handleFavoriteIp()}
+                  onSubmitFeedback={(positive) => void handleSubmitFeedback(positive)}
+                  onToggleGuiTip={handleToggleGuiTip}
+                  onCopyText={handleCopyText}
+                  onOpenSettings={() => setActiveTab('settings')}
+                />
+              )}
+
+              {activeTab === 'rankings' && (
+                <RankingsTab
+                  activeCarrierId={carrier.carrierId}
+                  history={history}
+                  proLockedCities={proLockedCities}
+                  busy={connectingAction || Boolean(benchmark?.active)}
+                  onConnect={(city, proto, port) => void handleConnect(city, proto, port)}
+                  onDeleteRecord={(id) => void handleDeleteRecord(id)}
+                  onClearProLocked={() => void handleClearProLocked()}
+                  onCopyText={handleCopyText}
+                  onGoToDashboard={() => setActiveTab('dashboard')}
+                />
+              )}
+
+              {activeTab === 'diagnostics' && (
+                <DiagnosticsTab
+                  logs={logs}
+                  onClearLogs={() => void handleClearLogs()}
+                  onCopyLogs={(text) => handleCopyText(text, 'لاگ‌های تشخیصی')}
+                />
+              )}
+
+              {activeTab === 'settings' && (
+                <SettingsTab
+                  settings={settings}
+                  onUpdateSettings={handleUpdateSettings}
+                  onPickCliPath={() => window.windGuide.pickCliPath()}
+                  onTestCli={(p) => window.windGuide.testCliConnection(p)}
+                  onFetchPorts={(proto) => window.windGuide.getPorts(proto)}
+                  onExportHistory={handleExportHistory}
+                  onImportHistory={handleImportHistory}
+                  onResetHistory={handleResetHistory}
+                />
+              )}
+            </>
+          )}
+        </div>
+      </main>
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}

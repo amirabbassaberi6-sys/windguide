@@ -1,0 +1,990 @@
+import { execFile } from 'child_process';
+import fs from 'fs/promises';
+import path from 'path';
+import { DEFAULT_PROTOCOL_PORTS } from '../../shared/presets';
+import {
+  CliTestResult,
+  IpActionResult,
+  LocationsResult,
+  VpnConnectionState,
+  WindscribeLocation,
+  WindscribeProtocol,
+  WindscribeStatus,
+} from '../../shared/types';
+import { DiagnosticsService } from './diagnostics';
+
+const ANSI_REGEX = /\x1B\[[0-?]*[ -/]*[@-~]/g;
+const PRO_LOCKED_REGEX =
+  /pro\s*(only|account|plan|location|feature|upgrade)|upgrade\s+to\s+pro|requires?\s+pro|location\s+is\s+locked|unavailable\s+on\s+free|not\s+available\s+for\s+free|build\s+a\s+plan|need\s+pro/i;
+const BUSY_REGEX =
+  /windscribe\s*cli\s+is\s+already\s+running|already\s+running|another\s+instance|cli\s+is\s+busy/i;
+const NOT_LOGGED_IN_REGEX =
+  /not\s+logged\s+in|please\s+log\s*in|logged\s+out|login\s+required|you\s+are\s+not\s+logged\s+in/i;
+
+export const OUTDATED_CLI_LOCATIONS_WARNING_FA =
+  'نسخه فعلی Windscribe از لیست ترمینالی پشتیبانی نمی‌کند؛ لطفاً Windscribe Desktop را به آخرین نسخه آپدیت کنید';
+
+export interface RawCliOutput {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  spawnErrorCode?: string;
+  cliPath: string;
+}
+
+export interface ConnectAttemptOutcome {
+  ok: boolean;
+  proLocked: boolean;
+  cancelled: boolean;
+  timedOut: boolean;
+  connectTimeMs: number;
+  status: WindscribeStatus;
+  errorFa?: string;
+}
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_REGEX, '').replace(/\r\n/g, '\n');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isProLockedMessage(text: string): boolean {
+  return PRO_LOCKED_REGEX.test(text);
+}
+
+/**
+ * Type-safe, Windows-safe wrapper around windscribe-cli.exe.
+ * - Uses child_process.execFile(..., { windowsHide: true, timeout }) ONLY (never shell/exec)
+ * - Enforces a strict async FIFO mutex queue so concurrent CLI calls never collide
+ * - Automatically retries transient "already running" responses up to 2 times with 500ms backoff
+ */
+export class WindscribeCliService {
+  private readonly diagnostics: DiagnosticsService;
+  private customCliPath = '';
+  private cachedResolvedPath: string | null = null;
+  private queueTail: Promise<unknown> = Promise.resolve();
+  private cachedLocations: LocationsResult | null = null;
+  private lastStatus: WindscribeStatus | null = null;
+
+  constructor(diagnostics: DiagnosticsService, customCliPath = '') {
+    this.diagnostics = diagnostics;
+    this.customCliPath = customCliPath;
+  }
+
+  public setCustomCliPath(cliPath: string): void {
+    this.customCliPath = cliPath.trim();
+    this.cachedResolvedPath = null;
+  }
+
+  public getLastStatus(): WindscribeStatus | null {
+    return this.lastStatus;
+  }
+
+  public getCachedLocations(): LocationsResult | null {
+    return this.cachedLocations;
+  }
+
+  public async resolveCliPath(overridePath?: string): Promise<string | null> {
+    const explicit = (overridePath ?? this.customCliPath).trim();
+    if (explicit) {
+      if (await fileExists(explicit)) {
+        return explicit;
+      }
+      return null;
+    }
+
+    if (this.cachedResolvedPath && (await fileExists(this.cachedResolvedPath))) {
+      return this.cachedResolvedPath;
+    }
+
+    const candidates: string[] = [];
+    if (process.platform === 'win32') {
+      candidates.push(
+        'C:\\Program Files\\Windscribe\\windscribe-cli.exe',
+        'C:\\Program Files (x86)\\Windscribe\\windscribe-cli.exe'
+      );
+      if (process.env.LOCALAPPDATA) {
+        candidates.push(path.join(process.env.LOCALAPPDATA, 'Windscribe', 'windscribe-cli.exe'));
+      }
+      const envPath = process.env.PATH || process.env.Path || '';
+      for (const dir of envPath.split(path.delimiter)) {
+        if (dir.trim()) {
+          candidates.push(path.join(dir.trim(), 'windscribe-cli.exe'));
+        }
+      }
+    } else {
+      candidates.push(
+        '/usr/bin/windscribe-cli',
+        '/usr/local/bin/windscribe-cli',
+        '/opt/windscribe/windscribe-cli'
+      );
+      const envPath = process.env.PATH || '';
+      for (const dir of envPath.split(path.delimiter)) {
+        if (dir.trim()) {
+          candidates.push(path.join(dir.trim(), 'windscribe-cli'));
+        }
+      }
+    }
+
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      const normalized = candidate.toLowerCase();
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      if (await fileExists(candidate)) {
+        this.cachedResolvedPath = candidate;
+        return candidate;
+      }
+    }
+
+    return null;
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queueTail.then(task, task);
+    this.queueTail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private execFileOnce(
+    cliPath: string,
+    args: string[],
+    timeoutMs: number
+  ): Promise<RawCliOutput> {
+    const started = Date.now();
+    return new Promise((resolve) => {
+      execFile(
+        cliPath,
+        args,
+        {
+          windowsHide: true,
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+        },
+        (error, stdout, stderr) => {
+          const durationMs = Date.now() - started;
+          const cleanStdout = stripAnsi(String(stdout ?? ''));
+          const cleanStderr = stripAnsi(String(stderr ?? ''));
+          if (!error) {
+            resolve({
+              stdout: cleanStdout,
+              stderr: cleanStderr,
+              exitCode: 0,
+              timedOut: false,
+              durationMs,
+              cliPath,
+            });
+            return;
+          }
+
+          const errObj = error as NodeJS.ErrnoException & {
+            code?: number | string;
+            killed?: boolean;
+            signal?: string | null;
+          };
+          const exitCode = typeof errObj.code === 'number' ? errObj.code : null;
+          const spawnErrorCode = typeof errObj.code === 'string' ? errObj.code : undefined;
+          const timedOut = Boolean(errObj.killed && errObj.signal === 'SIGTERM');
+
+          resolve({
+            stdout: cleanStdout,
+            stderr: cleanStderr || error.message,
+            exitCode,
+            timedOut,
+            durationMs,
+            spawnErrorCode,
+            cliPath,
+          });
+        }
+      );
+    });
+  }
+
+  public async runCommand(
+    args: string[],
+    options?: {
+      timeoutMs?: number;
+      allowBusyRetry?: boolean;
+      overridePath?: string;
+      quietLog?: boolean;
+    }
+  ): Promise<RawCliOutput> {
+    const timeoutMs = options?.timeoutMs ?? 12_000;
+    const allowBusyRetry = options?.allowBusyRetry ?? true;
+
+    return this.enqueue(async () => {
+      const cliPath = await this.resolveCliPath(options?.overridePath);
+      if (!cliPath) {
+        const expected =
+          options?.overridePath ||
+          this.customCliPath ||
+          'C:\\Program Files\\Windscribe\\windscribe-cli.exe';
+        if (!options?.quietLog) {
+          this.diagnostics.log({
+            source: 'cli',
+            level: 'warn',
+            title: 'فایل windscribe-cli.exe یافت نشد',
+            command: `${expected} ${args.join(' ')}`,
+            detail: 'Windscribe Desktop نصب نیست یا مسیر CLI در تنظیمات مشخص نشده است.',
+          });
+        }
+        return {
+          stdout: '',
+          stderr: 'ENOENT: windscribe-cli executable not found',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          spawnErrorCode: 'ENOENT',
+          cliPath: expected,
+        };
+      }
+
+      const maxAttempts = allowBusyRetry ? 3 : 1;
+      let lastRes: RawCliOutput | null = null;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const res = await this.execFileOnce(cliPath, args, timeoutMs);
+        lastRes = res;
+
+        const combined = `${res.stdout}\n${res.stderr}`;
+        const isTransientBusy = BUSY_REGEX.test(combined);
+
+        if (isTransientBusy && attempt < maxAttempts) {
+          this.diagnostics.log({
+            source: 'cli',
+            level: 'warn',
+            title: `صف CLI مشغول بود — تلاش مجدد (${attempt}/${maxAttempts - 1})`,
+            command: `windscribe-cli ${args.join(' ')}`,
+            durationMs: res.durationMs,
+            exitCode: res.exitCode,
+            detail: combined.trim(),
+          });
+          await sleep(500);
+          continue;
+        }
+
+        if (!options?.quietLog) {
+          const isOk = res.exitCode === 0 && !res.timedOut && !res.spawnErrorCode;
+          this.diagnostics.log({
+            source: 'cli',
+            level: isOk ? 'info' : res.timedOut ? 'warn' : 'error',
+            title: `اجرای windscribe-cli ${args[0] ?? ''}`,
+            command: `"${cliPath}" ${args.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ')}`,
+            durationMs: res.durationMs,
+            exitCode: res.exitCode,
+            detail: [
+              res.stdout.trim() ? `STDOUT:\n${res.stdout.trim()}` : '',
+              res.stderr.trim() ? `STDERR:\n${res.stderr.trim()}` : '',
+              res.timedOut ? '(تایم‌اوت فرمان)' : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+          });
+        }
+
+        return res;
+      }
+
+      return lastRes!;
+    });
+  }
+
+  public parseStatusOutput(raw: RawCliOutput): WindscribeStatus {
+    const checkedAt = new Date().toISOString();
+    const combined = `${raw.stdout}\n${raw.stderr}`.trim();
+
+    if (raw.spawnErrorCode === 'ENOENT') {
+      return {
+        cliInstalled: false,
+        cliPath: raw.cliPath,
+        loggedIn: false,
+        state: 'unknown',
+        locationRaw: '',
+        city: '',
+        nickname: '',
+        protocol: '',
+        port: null,
+        assignedIp: '',
+        firewallState: '',
+        dataUsage: '',
+        unverifiedTunnel: false,
+        networkDisruptionWarning: false,
+        rawOutput: combined,
+        checkedAt,
+        issue: 'not_installed',
+        issueMessageFa:
+          'برنامه Windscribe Desktop یا فایل windscribe-cli.exe یافت نشد. آن را نصب کنید یا مسیر فایل را در بخش تنظیمات انتخاب نمایید.',
+      };
+    }
+
+    if (NOT_LOGGED_IN_REGEX.test(combined)) {
+      return {
+        cliInstalled: true,
+        cliPath: raw.cliPath,
+        loggedIn: false,
+        state: 'disconnected',
+        locationRaw: '',
+        city: '',
+        nickname: '',
+        protocol: '',
+        port: null,
+        assignedIp: '',
+        firewallState: '',
+        dataUsage: '',
+        unverifiedTunnel: false,
+        networkDisruptionWarning: false,
+        rawOutput: combined,
+        checkedAt,
+        issue: 'not_logged_in',
+        issueMessageFa:
+          'وارد حساب Windscribe نشده‌اید. ابتدا Windscribe Desktop را باز کنید و وارد حساب کاربری خود شوید.',
+      };
+    }
+
+    const lines = raw.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    let state: VpnConnectionState = 'unknown';
+    let unverifiedTunnel = false;
+    let locationRaw = '';
+    let city = '';
+    let nickname = '';
+    let protocol = '';
+    let port: number | null = null;
+    let assignedIp = '';
+    let firewallState = '';
+    let dataUsage = '';
+    const networkDisruptionWarning =
+      /disrupt|no\s+internet|connectivity\s+issue|internet\s+connectivity|unable\s+to\s+verify/i.test(
+        combined
+      );
+
+    // 1. Parse Connect state line (handling *Connected marker cleanly!)
+    const stateLine =
+      lines.find((l) => /^(connect\s*state|status|state)\s*:/i.test(l)) ??
+      lines.find((l) => /(\*?\s*connected|disconnected|connecting|disconnecting)/i.test(l)) ??
+      '';
+
+    const stateValue = stateLine.includes(':')
+      ? stateLine.slice(stateLine.indexOf(':') + 1).trim()
+      : stateLine.trim();
+
+    if (/disconnecting/i.test(stateValue)) {
+      state = 'disconnecting';
+    } else if (/disconnected/i.test(stateValue)) {
+      state = 'disconnected';
+    } else if (/connecting/i.test(stateValue)) {
+      state = 'connecting';
+    } else if (/^\*\s*connected\b/i.test(stateValue) || /\*connected\b/i.test(stateValue)) {
+      state = 'connected_unverified';
+      unverifiedTunnel = true;
+    } else if (/\bconnected\b/i.test(stateValue)) {
+      state = 'connected';
+    }
+
+    // Extract inline location from "Connect state: *Connected: Frankfurt - Castle" or "Connected to Zurich"
+    const inlineLocMatch = stateValue.match(/\*?connected\s*(?::|to)?\s*(.+)$/i);
+    if (inlineLocMatch && inlineLocMatch[1]) {
+      const candidateLoc = inlineLocMatch[1].trim();
+      if (candidateLoc && !/^(on|off|yes|no)$/i.test(candidateLoc)) {
+        locationRaw = candidateLoc;
+      }
+    }
+
+    // Parse remaining structured lines
+    for (const line of lines) {
+      const locLine = line.match(/^(?:location|server|city)\s*:\s*(.+)$/i);
+      if (locLine && locLine[1] && !locationRaw) {
+        locationRaw = locLine[1].trim();
+      }
+
+      const protoLine = line.match(/^(?:protocol|connection\s*mode|tunnel)\s*:\s*(.+)$/i);
+      if (protoLine && protoLine[1]) {
+        const val = protoLine[1].trim();
+        const combinedProtoPort = val.match(
+          /\b(wireguard|ikev2|wstunnel|stealth|udp|tcp)\b(?:\s*[:/(\s]\s*(\d{1,5})\)?)?/i
+        );
+        if (combinedProtoPort) {
+          protocol = combinedProtoPort[1].toLowerCase();
+          if (combinedProtoPort[2]) {
+            const p = Number.parseInt(combinedProtoPort[2], 10);
+            if (p >= 1 && p <= 65535) port = p;
+          }
+        } else if (!protocol) {
+          protocol = val;
+        }
+      }
+
+      const portLine = line.match(/^port\s*:\s*(\d{1,5})/i);
+      if (portLine && portLine[1]) {
+        const p = Number.parseInt(portLine[1], 10);
+        if (p >= 1 && p <= 65535) port = p;
+      }
+
+      const ipLine = line.match(
+        /^(?:ip|vpn\s*ip|assigned\s*ip|tunnel\s*ip|external\s*ip)\s*:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})/i
+      );
+      if (ipLine && ipLine[1]) {
+        assignedIp = ipLine[1].trim();
+      } else if (!assignedIp && /\bip\b/i.test(line)) {
+        const fallbackIp = line.match(/\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b/);
+        if (fallbackIp) {
+          assignedIp = fallbackIp[1];
+        }
+      }
+
+      const fwLine = line.match(/^firewall(?:\s*state)?\s*:\s*(.+)$/i);
+      if (fwLine && fwLine[1]) {
+        firewallState = fwLine[1].trim();
+      }
+
+      const dataLine = line.match(/^(?:data(?:\s*transferred|\s*used|\s*left)?|bandwidth)\s*:\s*(.+)$/i);
+      if (dataLine && dataLine[1]) {
+        dataUsage = dataLine[1].trim();
+      }
+    }
+
+    // Split locationRaw into city and nickname
+    if (locationRaw) {
+      const cleanedLoc = locationRaw.replace(/^\[.*?\]\s*/, '').trim();
+      if (cleanedLoc.includes(' - ')) {
+        const parts = cleanedLoc
+          .split(' - ')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (parts.length >= 3) {
+          city = parts[1];
+          nickname = parts.slice(2).join(' - ');
+        } else if (parts.length === 2) {
+          city = parts[0];
+          nickname = parts[1];
+        } else {
+          city = cleanedLoc;
+        }
+      } else {
+        const parenMatch = cleanedLoc.match(/^(.+?)\s*\((.+?)\)$/);
+        if (parenMatch) {
+          city = parenMatch[1].trim();
+          nickname = parenMatch[2].trim();
+        } else {
+          city = cleanedLoc;
+        }
+      }
+    }
+
+    const issue =
+      raw.timedOut || (raw.exitCode !== 0 && state === 'unknown') ? 'error' : 'none';
+    const issueMessageFa =
+      issue === 'error'
+        ? raw.timedOut
+          ? 'پاسخ‌گویی windscribe-cli.exe بیش از حد طول کشید.'
+          : `خطا در خواندن وضعیت Windscribe CLI: ${raw.stderr.trim() || `کد خروجی ${raw.exitCode}`}`
+        : '';
+
+    return {
+      cliInstalled: true,
+      cliPath: raw.cliPath,
+      loggedIn: true,
+      state,
+      locationRaw,
+      city,
+      nickname,
+      protocol,
+      port,
+      assignedIp,
+      firewallState,
+      dataUsage,
+      unverifiedTunnel,
+      networkDisruptionWarning,
+      rawOutput: combined,
+      checkedAt,
+      issue,
+      issueMessageFa,
+    };
+  }
+
+  public async getStatus(options?: { quietLog?: boolean; overridePath?: string }): Promise<WindscribeStatus> {
+    const raw = await this.runCommand(['status'], {
+      timeoutMs: 8000,
+      quietLog: options?.quietLog,
+      overridePath: options?.overridePath,
+    });
+    const parsed = this.parseStatusOutput(raw);
+    if (!options?.overridePath) {
+      this.lastStatus = parsed;
+    }
+    return parsed;
+  }
+
+  public async testCliConnection(overridePath?: string): Promise<CliTestResult> {
+    const resolved = await this.resolveCliPath(overridePath);
+    const status = await this.getStatus({ overridePath });
+
+    if (!status.cliInstalled) {
+      return {
+        ok: false,
+        resolvedPath: resolved || overridePath || status.cliPath,
+        status,
+        messageFa: status.issueMessageFa,
+      };
+    }
+
+    if (!status.loggedIn) {
+      return {
+        ok: false,
+        resolvedPath: status.cliPath,
+        status,
+        messageFa: status.issueMessageFa,
+      };
+    }
+
+    if (status.issue === 'error') {
+      return {
+        ok: false,
+        resolvedPath: status.cliPath,
+        status,
+        messageFa: status.issueMessageFa,
+      };
+    }
+
+    return {
+      ok: true,
+      resolvedPath: status.cliPath,
+      status,
+      messageFa: `اتصال به Windscribe CLI برقرار است (وضعیت فعلی: ${
+        status.state === 'connected' || status.state === 'connected_unverified'
+          ? `متصل به ${status.city || status.locationRaw}`
+          : status.state === 'disconnected'
+            ? 'قطع'
+            : status.state
+      }).`,
+    };
+  }
+
+  public parseLocationsOutput(rawOutput: string): LocationsResult {
+    const fetchedAt = new Date().toISOString();
+    const cleaned = stripAnsi(rawOutput).trim();
+    if (!cleaned) {
+      return {
+        locations: [],
+        cities: [],
+        supported: false,
+        warningMessageFa: OUTDATED_CLI_LOCATIONS_WARNING_FA,
+        fetchedAt,
+      };
+    }
+
+    const lines = cleaned.split('\n');
+    const locations: WindscribeLocation[] = [];
+    let currentRegion = '';
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^[-=_*#]+$/.test(trimmed)) continue;
+      if (/^(region|country|location|city|nickname|status|best\s+location|static\s+ips?)\b/i.test(trimmed)) {
+        continue;
+      }
+
+      const isProOnly = /(\s\*$|\*\s*$|\[pro\]|\(pro\)|\bpro\s+only\b)/i.test(trimmed);
+      const lineNoMarkers = trimmed
+        .replace(/\[pro\]|\(pro\)|\(10g\)|\[10g\]/gi, '')
+        .replace(/\*+$/g, '')
+        .trim();
+
+      // Pattern 1: "Region - City - Nickname" or "City - Nickname"
+      if (lineNoMarkers.includes(' - ')) {
+        const parts = lineNoMarkers
+          .split(' - ')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (parts.length >= 3) {
+          currentRegion = parts[0];
+          locations.push({
+            region: parts[0],
+            city: parts[1],
+            nickname: parts.slice(2).join(' - '),
+            isProOnly,
+            rawLine: trimmed,
+          });
+          continue;
+        } else if (parts.length === 2) {
+          locations.push({
+            region: currentRegion || parts[0],
+            city: parts[0],
+            nickname: parts[1],
+            isProOnly,
+            rawLine: trimmed,
+          });
+          continue;
+        }
+      }
+
+      // Pattern 2: Tab or multi-space separated columns: "Germany   Frankfurt   Castle"
+      const cols = lineNoMarkers
+        .split(/\t+|\s{2,}/)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      if (cols.length >= 3) {
+        currentRegion = cols[0];
+        locations.push({
+          region: cols[0],
+          city: cols[1],
+          nickname: cols.slice(2).join(' '),
+          isProOnly,
+          rawLine: trimmed,
+        });
+        continue;
+      } else if (cols.length === 2 && rawLine.startsWith(' ')) {
+        locations.push({
+          region: currentRegion || 'Unknown',
+          city: cols[0],
+          nickname: cols[1],
+          isProOnly,
+          rawLine: trimmed,
+        });
+        continue;
+      }
+
+      // Pattern 3: Region header line (non-indented, single phrase)
+      if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t') && cols.length === 1) {
+        currentRegion = cols[0].replace(/:$/, '').trim();
+      }
+    }
+
+    const citySet = new Set<string>();
+    for (const loc of locations) {
+      if (loc.city && !/^best$/i.test(loc.city)) {
+        citySet.add(loc.city);
+      }
+    }
+    const cities = Array.from(citySet);
+
+    if (cities.length === 0) {
+      return {
+        locations: [],
+        cities: [],
+        supported: false,
+        warningMessageFa: OUTDATED_CLI_LOCATIONS_WARNING_FA,
+        fetchedAt,
+      };
+    }
+
+    return {
+      locations,
+      cities,
+      supported: true,
+      fetchedAt,
+    };
+  }
+
+  public async getLocations(force = false): Promise<LocationsResult> {
+    if (!force && this.cachedLocations && this.cachedLocations.cities.length > 0) {
+      return this.cachedLocations;
+    }
+
+    const raw = await this.runCommand(['locations'], { timeoutMs: 12_000 });
+    if (raw.spawnErrorCode === 'ENOENT') {
+      return {
+        locations: [],
+        cities: [],
+        supported: false,
+        warningMessageFa:
+          'windscribe-cli.exe یافت نشد؛ از لیست شهرهای قابل ویرایش پروفایل اپراتور استفاده می‌شود.',
+        fetchedAt: new Date().toISOString(),
+      };
+    }
+
+    const parsed = this.parseLocationsOutput(raw.stdout);
+    if (!parsed.supported) {
+      this.diagnostics.log({
+        source: 'cli',
+        level: 'warn',
+        title: 'لیست سرورها از ترمینال قابل خواندن نبود',
+        detail: parsed.warningMessageFa,
+      });
+    }
+    this.cachedLocations = parsed;
+    return parsed;
+  }
+
+  public async getPorts(protocol: WindscribeProtocol): Promise<number[]> {
+    const raw = await this.runCommand(['ports', protocol], { timeoutMs: 8000 });
+    if (raw.spawnErrorCode === 'ENOENT' || raw.exitCode !== 0) {
+      return DEFAULT_PROTOCOL_PORTS[protocol] ?? [443];
+    }
+
+    const matches = raw.stdout.match(/\b\d{1,5}\b/g) ?? [];
+    const ports: number[] = [];
+    for (const m of matches) {
+      const p = Number.parseInt(m, 10);
+      if (p >= 1 && p <= 65535 && !ports.includes(p)) {
+        ports.push(p);
+      }
+    }
+
+    if (ports.length === 0) {
+      return DEFAULT_PROTOCOL_PORTS[protocol] ?? [443];
+    }
+    return ports;
+  }
+
+  public async disconnect(maxWaitMs = 5000): Promise<WindscribeStatus> {
+    await this.runCommand(['disconnect'], { timeoutMs: 8000 });
+
+    const deadline = Date.now() + maxWaitMs;
+    let status = await this.getStatus({ quietLog: true });
+    while (status.cliInstalled && status.state !== 'disconnected' && Date.now() < deadline) {
+      await sleep(700);
+      status = await this.getStatus({ quietLog: true });
+    }
+    return status;
+  }
+
+  public async connect(
+    city: string,
+    protocol: WindscribeProtocol,
+    port: number,
+    options?: {
+      timeoutMs?: number;
+      shouldCancel?: () => boolean;
+    }
+  ): Promise<ConnectAttemptOutcome> {
+    const timeoutMs = options?.timeoutMs ?? 14_000;
+    const startedAt = Date.now();
+    const protoArg = `${protocol}:${port}`;
+
+    // Use strict array arguments: ['connect', '-n', city, `${protocol}:${port}`]
+    const raw = await this.runCommand(['connect', '-n', city, protoArg], {
+      timeoutMs: Math.max(timeoutMs, 12_000),
+    });
+
+    const combined = `${raw.stdout}\n${raw.stderr}`.trim();
+    if (raw.spawnErrorCode === 'ENOENT') {
+      const status = this.parseStatusOutput(raw);
+      return {
+        ok: false,
+        proLocked: false,
+        cancelled: false,
+        timedOut: false,
+        connectTimeMs: Date.now() - startedAt,
+        status,
+        errorFa: status.issueMessageFa,
+      };
+    }
+
+    if (NOT_LOGGED_IN_REGEX.test(combined)) {
+      const status = await this.getStatus({ quietLog: true });
+      return {
+        ok: false,
+        proLocked: false,
+        cancelled: false,
+        timedOut: false,
+        connectTimeMs: Date.now() - startedAt,
+        status,
+        errorFa: 'ابتدا در برنامه Windscribe Desktop وارد حساب کاربری خود شوید.',
+      };
+    }
+
+    if (isProLockedMessage(combined)) {
+      const status = await this.getStatus({ quietLog: true });
+      return {
+        ok: false,
+        proLocked: true,
+        cancelled: false,
+        timedOut: false,
+        connectTimeMs: Date.now() - startedAt,
+        status,
+        errorFa: `سرور ${city} نیازمند اشتراک Pro است و در اسکن‌های بعدی رد می‌شود.`,
+      };
+    }
+
+    // Poll status every 1.2s until Connected / *Connected, Failed, or Timeout
+    const deadline = startedAt + timeoutMs;
+    let latestStatus = await this.getStatus({ quietLog: true });
+
+    while (Date.now() < deadline) {
+      if (options?.shouldCancel?.()) {
+        return {
+          ok: false,
+          proLocked: false,
+          cancelled: true,
+          timedOut: false,
+          connectTimeMs: Date.now() - startedAt,
+          status: latestStatus,
+          errorFa: 'اتصال توسط کاربر متوقف شد.',
+        };
+      }
+
+      if (latestStatus.state === 'connected' || latestStatus.state === 'connected_unverified') {
+        return {
+          ok: true,
+          proLocked: false,
+          cancelled: false,
+          timedOut: false,
+          connectTimeMs: Date.now() - startedAt,
+          status: latestStatus,
+        };
+      }
+
+      if (isProLockedMessage(latestStatus.rawOutput)) {
+        return {
+          ok: false,
+          proLocked: true,
+          cancelled: false,
+          timedOut: false,
+          connectTimeMs: Date.now() - startedAt,
+          status: latestStatus,
+          errorFa: `سرور ${city} نیازمند اشتراک Pro است.`,
+        };
+      }
+
+      // If CLI command exited cleanly with non-zero failure and status is clearly disconnected after grace period
+      const elapsed = Date.now() - startedAt;
+      if (latestStatus.state === 'disconnected' && elapsed > 3000 && raw.exitCode !== 0) {
+        return {
+          ok: false,
+          proLocked: false,
+          cancelled: false,
+          timedOut: false,
+          connectTimeMs: elapsed,
+          status: latestStatus,
+          errorFa: combined || `اتصال به ${city} (${protoArg}) ناموفق بود.`,
+        };
+      }
+
+      await sleep(1200);
+      latestStatus = await this.getStatus({ quietLog: true });
+    }
+
+    // Final check right at deadline
+    if (latestStatus.state === 'connected' || latestStatus.state === 'connected_unverified') {
+      return {
+        ok: true,
+        proLocked: false,
+        cancelled: false,
+        timedOut: false,
+        connectTimeMs: Date.now() - startedAt,
+        status: latestStatus,
+      };
+    }
+
+    return {
+      ok: false,
+      proLocked: false,
+      cancelled: false,
+      timedOut: true,
+      connectTimeMs: Date.now() - startedAt,
+      status: latestStatus,
+      errorFa: `زمان اتصال به ${city} (${protoArg}) به پایان رسید (${Math.round(timeoutMs / 1000)} ثانیه).`,
+    };
+  }
+
+  public async rotateIp(): Promise<IpActionResult> {
+    const raw = await this.runCommand(['ip', 'rotate'], {
+      timeoutMs: 16_000,
+      allowBusyRetry: false,
+    });
+    const combined = `${raw.stdout}\n${raw.stderr}`.trim();
+
+    if (raw.spawnErrorCode === 'ENOENT') {
+      return {
+        status: 'error',
+        messageFa: 'فایل windscribe-cli.exe یافت نشد.',
+        rawOutput: combined,
+      };
+    }
+
+    // Exit code 2 => rotation already in progress (graceful toast, not an error)
+    if (raw.exitCode === 2 || /already\s+in\s+progress|rotation\s+in\s+progress/i.test(combined)) {
+      return {
+        status: 'already_in_progress',
+        messageFa: 'تعویض آی‌پی هم‌اکنون در حال انجام است؛ چند لحظه صبر کنید.',
+        rawOutput: combined,
+      };
+    }
+
+    if (isProLockedMessage(combined) || /free\s+user|not\s+available|only\s+for\s+pro/i.test(combined)) {
+      return {
+        status: 'pro_required',
+        messageFa: 'تعویض آی‌پی برای حساب رایگان یا این لوکیشن در دسترس نیست (نیازمند اشتراک Pro).',
+        rawOutput: combined,
+      };
+    }
+
+    if (raw.exitCode !== 0) {
+      return {
+        status: 'error',
+        messageFa: combined || 'تعویض آی‌پی ناموفق بود.',
+        rawOutput: combined,
+      };
+    }
+
+    await sleep(1200);
+    const updatedStatus = await this.getStatus({ quietLog: true });
+    return {
+      status: 'ok',
+      newIp: updatedStatus.assignedIp,
+      messageFa: updatedStatus.assignedIp
+        ? `آی‌پی با موفقیت به ${updatedStatus.assignedIp} تغییر کرد.`
+        : 'درخواست تعویض آی‌پی با موفقیت اجرا شد.',
+      rawOutput: combined,
+    };
+  }
+
+  public async favoriteIp(): Promise<IpActionResult> {
+    const raw = await this.runCommand(['ip', 'fav'], {
+      timeoutMs: 10_000,
+      allowBusyRetry: true,
+    });
+    const combined = `${raw.stdout}\n${raw.stderr}`.trim();
+
+    if (raw.spawnErrorCode === 'ENOENT') {
+      return {
+        status: 'error',
+        messageFa: 'فایل windscribe-cli.exe یافت نشد.',
+        rawOutput: combined,
+      };
+    }
+
+    if (isProLockedMessage(combined) || /free\s+user|not\s+available|only\s+for\s+pro/i.test(combined)) {
+      return {
+        status: 'pro_required',
+        messageFa: 'ذخیره آی‌پی ثابت (Favorite IP) در این نسخه/پلن در دسترس نیست.',
+        rawOutput: combined,
+      };
+    }
+
+    if (raw.exitCode !== 0) {
+      return {
+        status: 'error',
+        messageFa: combined || 'ذخیره آی‌پی ناموفق بود.',
+        rawOutput: combined,
+      };
+    }
+
+    return {
+      status: 'ok',
+      messageFa: 'آی‌پی فعلی در علاقه‌مندی‌های Windscribe ذخیره شد.',
+      rawOutput: combined,
+    };
+  }
+}

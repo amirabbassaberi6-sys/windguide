@@ -1,0 +1,319 @@
+export type CarrierId = 'hamrah_aval' | 'samantel' | 'irancell' | 'rightel' | 'other';
+
+export type WindscribeProtocol = 'wireguard' | 'ikev2' | 'udp' | 'tcp' | 'stealth' | 'wstunnel';
+
+export interface ProtocolPort {
+  protocol: WindscribeProtocol;
+  port: number;
+}
+
+export interface GuiSettingTip {
+  id: string;
+  category: 'tunnel' | 'app' | 'network';
+  badgeFa: string;
+  titleFa: string;
+  descriptionFa: string;
+  pathHint?: string;
+}
+
+export interface CarrierProfilePreset {
+  id: CarrierId;
+  nameFa: string;
+  nameEn: string;
+  shortLabel: string;
+  asns: string[];
+  priorityProtocols: ProtocolPort[];
+  candidateCities: string[];
+  guiTips: GuiSettingTip[];
+}
+
+export interface CarrierCustomProfile {
+  priorityProtocols: ProtocolPort[];
+  candidateCities: string[];
+}
+
+export interface CarrierDetectionResult {
+  carrierId: CarrierId;
+  autoDetectedCarrierId: CarrierId;
+  isManualOverride: boolean;
+  carrierNameFa: string;
+  isp: string;
+  org: string;
+  asn: string;
+  publicIp: string;
+  countryCode: string;
+  providerUsed: string;
+  fingerprint: string;
+  detectedAt: string;
+  vpnGuardActive: boolean;
+  vpnGuardMessage?: string;
+  error?: string;
+  fromCache?: boolean;
+}
+
+export type VpnConnectionState =
+  | 'connected'
+  | 'connected_unverified'
+  | 'connecting'
+  | 'disconnecting'
+  | 'disconnected'
+  | 'unknown';
+
+export type CliHealthIssue = 'none' | 'not_installed' | 'not_logged_in' | 'outdated_locations' | 'error';
+
+export interface WindscribeStatus {
+  cliInstalled: boolean;
+  cliPath: string;
+  loggedIn: boolean;
+  state: VpnConnectionState;
+  locationRaw: string;
+  city: string;
+  nickname: string;
+  protocol: string;
+  port: number | null;
+  assignedIp: string;
+  firewallState: string;
+  dataUsage: string;
+  unverifiedTunnel: boolean;
+  networkDisruptionWarning: boolean;
+  rawOutput: string;
+  checkedAt: string;
+  issue: CliHealthIssue;
+  issueMessageFa: string;
+}
+
+export interface WindscribeLocation {
+  region: string;
+  city: string;
+  nickname: string;
+  isProOnly: boolean;
+  rawLine: string;
+}
+
+export interface LocationsResult {
+  locations: WindscribeLocation[];
+  cities: string[];
+  supported: boolean;
+  warningMessageFa?: string;
+  fetchedAt: string;
+}
+
+export interface TunnelProbeResult {
+  ok: boolean;
+  avgLatencyMs: number | null;
+  minLatencyMs: number | null;
+  maxLatencyMs: number | null;
+  probesPassed: number;
+  probesTotal: number;
+  endpointUsed: string;
+  error?: string;
+  checkedAt: string;
+}
+
+export interface ServerHistoryRecord {
+  id: string;
+  carrierId: CarrierId;
+  city: string;
+  protocol: WindscribeProtocol;
+  port: number;
+  assignedIp: string;
+  avgLatencyMs: number | null;
+  connectTimeMs: number | null;
+  successCount: number;
+  failCount: number;
+  thumbsUpCount: number;
+  thumbsDownCount: number;
+  lastSuccessAt: string | null;
+  lastTestedAt: string;
+  isFavoriteIp?: boolean;
+}
+
+export interface StabilityScoreBreakdown {
+  total: number;
+  successPts: number;
+  latencyPts: number;
+  recencyPts: number;
+  feedbackPts: number;
+  successRatePct: number;
+}
+
+export interface ScoredRecommendation {
+  carrierId: CarrierId;
+  city: string;
+  protocol: WindscribeProtocol;
+  port: number;
+  assignedIp: string;
+  avgLatencyMs: number | null;
+  connectTimeMs: number | null;
+  stabilityScore: number;
+  scoreBreakdown: StabilityScoreBreakdown;
+  isProven: boolean;
+  record?: ServerHistoryRecord;
+}
+
+export type BenchmarkMode = 'quick' | 'deep';
+
+export type BenchmarkCandidateStatus =
+  | 'queued'
+  | 'disconnecting'
+  | 'connecting'
+  | 'verifying_tunnel'
+  | 'passed'
+  | 'failed'
+  | 'pro_locked'
+  | 'cancelled';
+
+export interface BenchmarkCandidateResult {
+  id: string;
+  city: string;
+  protocol: WindscribeProtocol;
+  port: number;
+  status: BenchmarkCandidateStatus;
+  assignedIp: string;
+  connectTimeMs: number | null;
+  avgLatencyMs: number | null;
+  probesPassed: number;
+  probesTotal: number;
+  errorReason?: string;
+  stabilityScore?: number;
+}
+
+export interface BenchmarkProgress {
+  runId: string;
+  active: boolean;
+  cancelling: boolean;
+  mode: BenchmarkMode;
+  carrierId: CarrierId;
+  currentIndex: number;
+  total: number;
+  phaseTextFa: string;
+  candidates: BenchmarkCandidateResult[];
+  winner: BenchmarkCandidateResult | null;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface DiagnosticLogEntry {
+  id: string;
+  timestamp: string;
+  source: 'cli' | 'carrier' | 'benchmark' | 'system';
+  level: 'info' | 'success' | 'warn' | 'error';
+  title: string;
+  command?: string;
+  durationMs?: number;
+  exitCode?: number | null;
+  detail?: string;
+}
+
+export interface AppSettings {
+  cliPath: string;
+  theme: 'dark' | 'light';
+  minimizeToTray: boolean;
+  scanConnectTimeoutSec: number;
+  quickScanCount: number;
+  deepScanCount: number;
+  carrierProfiles: Record<CarrierId, CarrierCustomProfile>;
+  checkedGuiTips: Record<string, boolean>;
+}
+
+export interface PersistedState {
+  schemaVersion: number;
+  settings: AppSettings;
+  history: ServerHistoryRecord[];
+  proLockedCities: string[];
+  lastDetectedCarrier: CarrierDetectionResult | null;
+  manualCarrierOverride: CarrierId | null;
+}
+
+export interface IpActionResult {
+  status: 'ok' | 'already_in_progress' | 'pro_required' | 'error';
+  messageFa: string;
+  newIp?: string;
+  rawOutput?: string;
+}
+
+export interface ConnectResult {
+  ok: boolean;
+  status: WindscribeStatus;
+  tunnelProbe?: TunnelProbeResult;
+  proLocked?: boolean;
+  connectTimeMs: number;
+  errorFa?: string;
+}
+
+export interface CliTestResult {
+  ok: boolean;
+  resolvedPath: string;
+  status: WindscribeStatus;
+  messageFa: string;
+}
+
+export interface BootstrapPayload {
+  settings: AppSettings;
+  carrier: CarrierDetectionResult;
+  vpnStatus: WindscribeStatus;
+  locations: LocationsResult;
+  history: ServerHistoryRecord[];
+  proLockedCities: string[];
+  recommendation: ScoredRecommendation;
+  benchmark: BenchmarkProgress | null;
+  logs: DiagnosticLogEntry[];
+  lastTunnelProbe: TunnelProbeResult | null;
+}
+
+export interface WindGuideApi {
+  bootstrap: () => Promise<BootstrapPayload>;
+  detectCarrier: (force?: boolean) => Promise<CarrierDetectionResult>;
+  setManualCarrier: (carrierId: CarrierId | null) => Promise<CarrierDetectionResult>;
+  getStatus: () => Promise<WindscribeStatus>;
+  getLocations: (force?: boolean) => Promise<LocationsResult>;
+  getPorts: (protocol: WindscribeProtocol) => Promise<number[]>;
+  connect: (city: string, protocol: WindscribeProtocol, port: number) => Promise<ConnectResult>;
+  disconnect: () => Promise<WindscribeStatus>;
+  rotateIp: () => Promise<IpActionResult>;
+  favoriteIp: () => Promise<IpActionResult>;
+  probeTunnel: () => Promise<TunnelProbeResult>;
+  startBenchmark: (mode: BenchmarkMode) => Promise<BenchmarkProgress>;
+  cancelBenchmark: () => Promise<void>;
+  submitFeedback: (payload: {
+    carrierId: CarrierId;
+    city: string;
+    protocol: WindscribeProtocol;
+    port: number;
+    assignedIp?: string;
+    positive: boolean;
+  }) => Promise<{ history: ServerHistoryRecord[]; recommendation: ScoredRecommendation }>;
+  getRecommendation: (carrierId?: CarrierId) => Promise<ScoredRecommendation>;
+  updateSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
+  pickCliPath: () => Promise<string | null>;
+  testCliConnection: (customPath?: string) => Promise<CliTestResult>;
+  clearProLockedCities: () => Promise<string[]>;
+  deleteHistoryRecord: (id: string) => Promise<ServerHistoryRecord[]>;
+  exportHistory: () => Promise<{ ok: boolean; filePath?: string; messageFa: string }>;
+  importHistory: () => Promise<{
+    ok: boolean;
+    history?: ServerHistoryRecord[];
+    messageFa: string;
+  }>;
+  resetHistory: () => Promise<ServerHistoryRecord[]>;
+  clearLogs: () => Promise<void>;
+  windowAction: (action: 'minimize' | 'maximize' | 'close' | 'tray') => Promise<void>;
+  onCarrierUpdated: (cb: (carrier: CarrierDetectionResult) => void) => () => void;
+  onStatusUpdated: (cb: (status: WindscribeStatus) => void) => () => void;
+  onBenchmarkProgress: (cb: (progress: BenchmarkProgress) => void) => () => void;
+  onLogAppended: (cb: (entry: DiagnosticLogEntry) => void) => () => void;
+  onHistoryUpdated: (
+    cb: (payload: {
+      history: ServerHistoryRecord[];
+      recommendation: ScoredRecommendation;
+      proLockedCities: string[];
+    }) => void
+  ) => () => void;
+  onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    windGuide: WindGuideApi;
+  }
+}

@@ -1,0 +1,591 @@
+import { performance } from 'perf_hooks';
+import { CARRIER_PRESETS } from '../../shared/presets';
+import { buildRecordId, computeStabilityScore } from '../../shared/scoring';
+import {
+  BenchmarkCandidateResult,
+  BenchmarkMode,
+  BenchmarkProgress,
+  CarrierId,
+  ProtocolPort,
+  TunnelProbeResult,
+  WindscribeProtocol,
+} from '../../shared/types';
+import { DiagnosticsService } from './diagnostics';
+import { AtomicJsonStorage } from './storage';
+import { WindscribeCliService } from './windscribeCli';
+
+const PRIMARY_PROBE_URL = 'https://cp.cloudflare.com/generate_204';
+const FALLBACK_PROBE_URL = 'https://www.gstatic.com/generate_204';
+const PROBE_COUNT = 3;
+const PROBE_TIMEOUT_MS = 4000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runSingleHttpProbe(
+  url: string,
+  method: 'HEAD' | 'GET',
+  timeoutMs: number
+): Promise<{ ok: boolean; latencyMs: number; status?: number; error?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const start = performance.now();
+
+  try {
+    const res = await fetch(url, {
+      method,
+      redirect: 'manual',
+      headers: {
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+      },
+      signal: controller.signal,
+    });
+    const latencyMs = Math.round(performance.now() - start);
+    const ok = res.status === 204 || (res.status >= 200 && res.status < 300);
+    return { ok, latencyMs, status: res.status };
+  } catch (err) {
+    const latencyMs = Math.round(performance.now() - start);
+    const isAbort = (err as Error)?.name === 'AbortError';
+    return {
+      ok: false,
+      latencyMs,
+      error: isAbort ? `Timeout (${timeoutMs}ms)` : (err as Error)?.message || 'Network error',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Executes 3 real end-to-end HTTP 204 timing probes through the active network/tunnel.
+ * Catches blackholed/dead WireGuard handshakes where the CLI reports Connected but no traffic passes.
+ */
+export async function verifyTunnelConnectivity(
+  diagnostics: DiagnosticsService
+): Promise<TunnelProbeResult> {
+  const latencies: number[] = [];
+  const errors: string[] = [];
+  let endpointUsed = PRIMARY_PROBE_URL;
+
+  for (let i = 1; i <= PROBE_COUNT; i++) {
+    let probe = await runSingleHttpProbe(PRIMARY_PROBE_URL, 'HEAD', PROBE_TIMEOUT_MS);
+    if (!probe.ok && probe.status === 405) {
+      probe = await runSingleHttpProbe(PRIMARY_PROBE_URL, 'GET', PROBE_TIMEOUT_MS);
+    }
+
+    if (probe.ok) {
+      latencies.push(probe.latencyMs);
+      endpointUsed = PRIMARY_PROBE_URL;
+      continue;
+    }
+
+    // Fallback to gstatic 204 on failure/timeout
+    const fallback = await runSingleHttpProbe(FALLBACK_PROBE_URL, 'GET', PROBE_TIMEOUT_MS);
+    if (fallback.ok) {
+      latencies.push(fallback.latencyMs);
+      endpointUsed = FALLBACK_PROBE_URL;
+    } else {
+      errors.push(
+        `Probe #${i}: primary=${probe.error || `HTTP ${probe.status}`}, fallback=${fallback.error || `HTTP ${fallback.status}`}`
+      );
+    }
+  }
+
+  const probesPassed = latencies.length;
+  const ok = probesPassed > 0;
+  const avgLatencyMs = ok
+    ? Math.round(latencies.reduce((sum, x) => sum + x, 0) / latencies.length)
+    : null;
+  const minLatencyMs = ok ? Math.min(...latencies) : null;
+  const maxLatencyMs = ok ? Math.max(...latencies) : null;
+  const checkedAt = new Date().toISOString();
+
+  diagnostics.log({
+    source: 'benchmark',
+    level: ok ? 'success' : 'error',
+    title: ok
+      ? `تست عبور ترافیک تونل موفق (${probesPassed}/${PROBE_COUNT} — میانگین ${avgLatencyMs}ms)`
+      : `تست تونل ناموفق (0/${PROBE_COUNT} — احتمال Blackhole)`,
+    command: `HTTP 204 Probe → ${endpointUsed}`,
+    durationMs: avgLatencyMs ?? undefined,
+    detail: ok
+      ? `نمونه‌ها: ${latencies.map((l) => `${l}ms`).join(' ، ')} (کمترین: ${minLatencyMs}ms، بیشترین: ${maxLatencyMs}ms)`
+      : errors.join('\n'),
+  });
+
+  return {
+    ok,
+    avgLatencyMs,
+    minLatencyMs,
+    maxLatencyMs,
+    probesPassed,
+    probesTotal: PROBE_COUNT,
+    endpointUsed,
+    error: ok ? undefined : errors[0] || 'عبور ترافیک از تونل تایید نشد',
+    checkedAt,
+  };
+}
+
+type ProgressListener = (progress: BenchmarkProgress) => void;
+type HistoryChangedListener = () => void;
+
+export class BenchmarkEngine {
+  private readonly diagnostics: DiagnosticsService;
+  private readonly storage: AtomicJsonStorage;
+  private readonly cli: WindscribeCliService;
+
+  private readonly progressListeners = new Set<ProgressListener>();
+  private readonly historyListeners = new Set<HistoryChangedListener>();
+
+  private currentProgress: BenchmarkProgress | null = null;
+  private cancelRequested = false;
+  private running = false;
+
+  constructor(
+    diagnostics: DiagnosticsService,
+    storage: AtomicJsonStorage,
+    cli: WindscribeCliService
+  ) {
+    this.diagnostics = diagnostics;
+    this.storage = storage;
+    this.cli = cli;
+  }
+
+  public isRunning(): boolean {
+    return this.running;
+  }
+
+  public getCurrentProgress(): BenchmarkProgress | null {
+    return this.currentProgress;
+  }
+
+  public subscribeProgress(listener: ProgressListener): () => void {
+    this.progressListeners.add(listener);
+    return () => {
+      this.progressListeners.delete(listener);
+    };
+  }
+
+  public subscribeHistoryChanged(listener: HistoryChangedListener): () => void {
+    this.historyListeners.add(listener);
+    return () => {
+      this.historyListeners.delete(listener);
+    };
+  }
+
+  private emitProgress(progress: BenchmarkProgress): void {
+    this.currentProgress = {
+      ...progress,
+      candidates: progress.candidates.map((c) => ({ ...c })),
+      winner: progress.winner ? { ...progress.winner } : null,
+    };
+    for (const listener of this.progressListeners) {
+      try {
+        listener(this.currentProgress);
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  private notifyHistoryChanged(): void {
+    for (const listener of this.historyListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public requestCancel(): void {
+    if (!this.running || !this.currentProgress) return;
+    this.cancelRequested = true;
+    this.diagnostics.log({
+      source: 'benchmark',
+      level: 'warn',
+      title: 'درخواست توقف اسکن هوشمند توسط کاربر ثبت شد',
+    });
+    this.emitProgress({
+      ...this.currentProgress,
+      cancelling: true,
+      phaseTextFa: 'در حال توقف اسکن و بازگردانی بهترین سرور یافت‌شده...',
+    });
+  }
+
+  private buildCandidateMatrix(
+    carrierId: CarrierId,
+    mode: BenchmarkMode,
+    availableCities: string[]
+  ): Array<{ city: string; protocol: WindscribeProtocol; port: number }> {
+    const settings = this.storage.getSettings();
+    const limit = mode === 'quick' ? settings.quickScanCount : settings.deepScanCount;
+    const lockedSet = new Set(this.storage.getProLockedCities().map((c) => c.toLowerCase()));
+    const availableMap = new Map(availableCities.map((c) => [c.toLowerCase(), c]));
+
+    const customProfile = settings.carrierProfiles[carrierId] ?? CARRIER_PRESETS[carrierId];
+    const preset = CARRIER_PRESETS[carrierId];
+
+    const rawCities =
+      customProfile.candidateCities.length > 0 ? customProfile.candidateCities : preset.candidateCities;
+    const rawProtos: ProtocolPort[] =
+      customProfile.priorityProtocols.length > 0
+        ? customProfile.priorityProtocols
+        : preset.priorityProtocols;
+
+    // Intersect with real CLI locations when available
+    let candidateCities: string[];
+    if (availableCities.length > 0) {
+      candidateCities = rawCities
+        .filter((c) => !lockedSet.has(c.toLowerCase()) && availableMap.has(c.toLowerCase()))
+        .map((c) => availableMap.get(c.toLowerCase())!);
+
+      if (candidateCities.length === 0) {
+        candidateCities = availableCities.filter((c) => !lockedSet.has(c.toLowerCase())).slice(0, 6);
+      }
+    } else {
+      candidateCities = rawCities.filter((c) => !lockedSet.has(c.toLowerCase()));
+    }
+
+    if (candidateCities.length === 0) {
+      candidateCities = ['Frankfurt', 'Zurich', 'Amsterdam'];
+    }
+
+    const chosen: Array<{ city: string; protocol: WindscribeProtocol; port: number }> = [];
+    const seenKeys = new Set<string>();
+
+    const tryPush = (city: string, protocol: WindscribeProtocol, port: number) => {
+      if (chosen.length >= limit) return;
+      if (lockedSet.has(city.toLowerCase())) return;
+      const key = `${city.toLowerCase()}::${protocol}:${port}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      chosen.push({ city, protocol, port });
+    };
+
+    // 1. Prioritize previously proven successful combos for this carrier first
+    const provenRecords = this.storage
+      .getHistory()
+      .filter(
+        (r) =>
+          r.carrierId === carrierId &&
+          r.successCount > 0 &&
+          !lockedSet.has(r.city.toLowerCase()) &&
+          (availableCities.length === 0 || availableMap.has(r.city.toLowerCase()))
+      )
+      .sort((a, b) => computeStabilityScore(b).total - computeStabilityScore(a).total);
+
+    for (const rec of provenRecords) {
+      const canonicalCity = availableMap.get(rec.city.toLowerCase()) ?? rec.city;
+      tryPush(canonicalCity, rec.protocol, rec.port);
+    }
+
+    // 2. Diverse wave from carrier profile so Quick Mode tests both top cities and fallback protocols
+    const firstProto = rawProtos[0] ?? { protocol: 'wireguard' as WindscribeProtocol, port: 443 };
+    const secondProto = rawProtos[1];
+    const altProtocol = rawProtos.find((p) => p.protocol !== firstProto.protocol);
+
+    if (candidateCities[0]) tryPush(candidateCities[0], firstProto.protocol, firstProto.port);
+    if (candidateCities[1]) tryPush(candidateCities[1], firstProto.protocol, firstProto.port);
+    if (candidateCities[0] && altProtocol) {
+      tryPush(candidateCities[0], altProtocol.protocol, altProtocol.port);
+    }
+    if (candidateCities[0] && secondProto) {
+      tryPush(candidateCities[0], secondProto.protocol, secondProto.port);
+    }
+
+    // 3. Fill remaining slots systematically across (protocol priority x city priority)
+    for (const proto of rawProtos) {
+      for (const city of candidateCities) {
+        tryPush(city, proto.protocol, proto.port);
+        if (chosen.length >= limit) break;
+      }
+      if (chosen.length >= limit) break;
+    }
+
+    return chosen;
+  }
+
+  public async runBenchmark(carrierId: CarrierId, mode: BenchmarkMode): Promise<BenchmarkProgress> {
+    if (this.running && this.currentProgress) {
+      return this.currentProgress;
+    }
+
+    this.running = true;
+    this.cancelRequested = false;
+
+    const runId = `scan-${Date.now()}`;
+    const startedAt = new Date().toISOString();
+
+    this.diagnostics.log({
+      source: 'benchmark',
+      level: 'info',
+      title: `شروع اسکن هوشمند (${mode === 'quick' ? 'سریع' : 'عمیق'}) برای ${CARRIER_PRESETS[carrierId].nameFa}`,
+    });
+
+    try {
+      // Check CLI availability before starting scan
+      const initialStatus = await this.cli.getStatus({ quietLog: true });
+      if (!initialStatus.cliInstalled || !initialStatus.loggedIn) {
+        const failedProgress: BenchmarkProgress = {
+          runId,
+          active: false,
+          cancelling: false,
+          mode,
+          carrierId,
+          currentIndex: 0,
+          total: 0,
+          phaseTextFa: initialStatus.issueMessageFa || 'امکان اجرای اسکن وجود ندارد.',
+          candidates: [],
+          winner: null,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+        };
+        this.emitProgress(failedProgress);
+        return failedProgress;
+      }
+
+      const locationsResult = await this.cli.getLocations(false);
+      const matrix = this.buildCandidateMatrix(carrierId, mode, locationsResult.cities);
+
+      const candidates: BenchmarkCandidateResult[] = matrix.map((item) => ({
+        id: buildRecordId(carrierId, item.city, item.protocol, item.port),
+        city: item.city,
+        protocol: item.protocol,
+        port: item.port,
+        status: 'queued',
+        assignedIp: '',
+        connectTimeMs: null,
+        avgLatencyMs: null,
+        probesPassed: 0,
+        probesTotal: PROBE_COUNT,
+      }));
+
+      const progress: BenchmarkProgress = {
+        runId,
+        active: true,
+        cancelling: false,
+        mode,
+        carrierId,
+        currentIndex: 0,
+        total: candidates.length,
+        phaseTextFa: `آماده‌سازی ${candidates.length} کاندیدا برای اسکن...`,
+        candidates,
+        winner: null,
+        startedAt,
+      };
+      this.emitProgress(progress);
+
+      const settings = this.storage.getSettings();
+      const connectTimeoutMs = settings.scanConnectTimeoutSec * 1000;
+      const runLockedCities = new Set(this.storage.getProLockedCities().map((c) => c.toLowerCase()));
+      let currentlyConnectedCandidateId: string | null = null;
+
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        progress.currentIndex = i;
+
+        if (this.cancelRequested) {
+          for (let j = i; j < candidates.length; j++) {
+            if (candidates[j].status === 'queued') {
+              candidates[j].status = 'cancelled';
+            }
+          }
+          this.emitProgress(progress);
+          break;
+        }
+
+        if (runLockedCities.has(cand.city.toLowerCase())) {
+          cand.status = 'pro_locked';
+          cand.errorReason = 'نیازمند اشتراک Pro (رد شد)';
+          this.emitProgress(progress);
+          continue;
+        }
+
+        // Step 1: Clean Pre-State — explicitly disconnect and verify Disconnected (max 5s)
+        cand.status = 'disconnecting';
+        progress.phaseTextFa = `[${i + 1}/${candidates.length}] قطع اتصال قبلی پیش از تست ${cand.city} (${cand.protocol}:${cand.port})...`;
+        this.emitProgress(progress);
+
+        await this.cli.disconnect(5000);
+        currentlyConnectedCandidateId = null;
+
+        if (this.cancelRequested) {
+          cand.status = 'cancelled';
+          continue;
+        }
+
+        // Step 2: Connect Attempt
+        cand.status = 'connecting';
+        progress.phaseTextFa = `[${i + 1}/${candidates.length}] در حال اتصال به ${cand.city} با ${cand.protocol}:${cand.port}...`;
+        this.emitProgress(progress);
+
+        const connectOutcome = await this.cli.connect(cand.city, cand.protocol, cand.port, {
+          timeoutMs: connectTimeoutMs,
+          shouldCancel: () => this.cancelRequested,
+        });
+
+        cand.connectTimeMs = connectOutcome.connectTimeMs;
+
+        if (connectOutcome.proLocked) {
+          runLockedCities.add(cand.city.toLowerCase());
+          await this.storage.markCityProLocked(cand.city);
+          cand.status = 'pro_locked';
+          cand.errorReason = connectOutcome.errorFa || 'نیازمند اشتراک Pro';
+          this.notifyHistoryChanged();
+          this.emitProgress(progress);
+          await this.cli.disconnect(5000);
+          continue;
+        }
+
+        if (connectOutcome.cancelled || this.cancelRequested) {
+          cand.status = 'cancelled';
+          this.emitProgress(progress);
+          await this.cli.disconnect(5000);
+          continue;
+        }
+
+        if (!connectOutcome.ok) {
+          cand.status = 'failed';
+          cand.errorReason = connectOutcome.errorFa || 'اتصال ناموفق بود';
+          await this.storage.recordAttempt({
+            carrierId,
+            city: cand.city,
+            protocol: cand.protocol,
+            port: cand.port,
+            success: false,
+            connectTimeMs: connectOutcome.connectTimeMs,
+          });
+          this.notifyHistoryChanged();
+          this.emitProgress(progress);
+          await this.cli.disconnect(5000);
+          continue;
+        }
+
+        // Step 3: Real End-to-End Tunnel Verification (wait 1s settle + 3 real 204 HTTP probes)
+        cand.status = 'verifying_tunnel';
+        cand.assignedIp = connectOutcome.status.assignedIp;
+        progress.phaseTextFa = `[${i + 1}/${candidates.length}] تست واقعی عبور ترافیک تونل روی ${cand.city}...`;
+        this.emitProgress(progress);
+
+        await sleep(1000);
+
+        if (this.cancelRequested) {
+          cand.status = 'cancelled';
+          this.emitProgress(progress);
+          await this.cli.disconnect(5000);
+          continue;
+        }
+
+        const probe = await verifyTunnelConnectivity(this.diagnostics);
+        cand.probesPassed = probe.probesPassed;
+        cand.probesTotal = probe.probesTotal;
+        cand.avgLatencyMs = probe.avgLatencyMs;
+
+        // Re-check status if IP wasn't populated yet right after handshake
+        if (!cand.assignedIp) {
+          const freshStatus = await this.cli.getStatus({ quietLog: true });
+          cand.assignedIp = freshStatus.assignedIp;
+        }
+
+        if (!probe.ok) {
+          cand.status = 'failed';
+          cand.errorReason = 'تونل متصل شد اما اینترنت عبور نکرد (Blackhole)';
+          await this.storage.recordAttempt({
+            carrierId,
+            city: cand.city,
+            protocol: cand.protocol,
+            port: cand.port,
+            success: false,
+            assignedIp: cand.assignedIp,
+            connectTimeMs: cand.connectTimeMs,
+          });
+          this.notifyHistoryChanged();
+          this.emitProgress(progress);
+          await this.cli.disconnect(5000);
+          continue;
+        }
+
+        // Passed! Persist metrics & calculate score
+        const updatedHistory = await this.storage.recordAttempt({
+          carrierId,
+          city: cand.city,
+          protocol: cand.protocol,
+          port: cand.port,
+          success: true,
+          assignedIp: cand.assignedIp,
+          avgLatencyMs: probe.avgLatencyMs,
+          connectTimeMs: cand.connectTimeMs,
+        });
+        const matchedRec = updatedHistory.find((r) => r.id === cand.id);
+        cand.stabilityScore = matchedRec ? computeStabilityScore(matchedRec).total : 70;
+        cand.status = 'passed';
+        currentlyConnectedCandidateId = cand.id;
+
+        this.notifyHistoryChanged();
+        this.emitProgress(progress);
+      }
+
+      // Rank passing candidates to select the best working winner
+      const passed = candidates
+        .filter((c) => c.status === 'passed')
+        .sort((a, b) => {
+          // Prefer full 3/3 probe pass first, then lowest latency, then highest stability score
+          if (b.probesPassed !== a.probesPassed) return b.probesPassed - a.probesPassed;
+          const latA = a.avgLatencyMs ?? 9999;
+          const latB = b.avgLatencyMs ?? 9999;
+          if (Math.abs(latA - latB) > 25) return latA - latB;
+          return (b.stabilityScore ?? 0) - (a.stabilityScore ?? 0);
+        });
+
+      const winner = passed[0] ?? null;
+      progress.winner = winner;
+
+      if (winner) {
+        if (currentlyConnectedCandidateId === winner.id) {
+          progress.phaseTextFa = `برنده اسکن: ${winner.city} (${winner.protocol}:${winner.port}) با پینگ ${winner.avgLatencyMs}ms — اتصال فعال ماند.`;
+        } else {
+          progress.phaseTextFa = `در حال اتصال به بهترین سرور یافت‌شده: ${winner.city} (${winner.protocol}:${winner.port})...`;
+          this.emitProgress(progress);
+          await this.cli.disconnect(5000);
+          const finalConnect = await this.cli.connect(winner.city, winner.protocol, winner.port, {
+            timeoutMs: connectTimeoutMs,
+          });
+          if (finalConnect.ok) {
+            if (finalConnect.status.assignedIp) {
+              winner.assignedIp = finalConnect.status.assignedIp;
+            }
+            progress.phaseTextFa = `اسکن تکمیل شد — متصل به برنده: ${winner.city} (${winner.protocol}:${winner.port}) با پینگ ${winner.avgLatencyMs}ms`;
+          } else {
+            progress.phaseTextFa = `اسکن تکمیل شد؛ اتصال مجدد به ${winner.city} انجام نشد — می‌توانید از جدول زیر دستی متصل شوید.`;
+          }
+        }
+      } else {
+        await this.cli.disconnect(5000);
+        progress.phaseTextFa = this.cancelRequested
+          ? 'اسکن متوقف شد و سرور سالمی پیش از توقف ثبت نشده بود.'
+          : 'هیچ‌یک از سرورهای تست‌شده ترافیک سالم نداشتند. تنظیمات AmneziaWG در Windscribe را بررسی کرده یا حالت عمیق را امتحان کنید.';
+      }
+
+      progress.active = false;
+      progress.cancelling = false;
+      progress.finishedAt = new Date().toISOString();
+      this.emitProgress(progress);
+
+      this.diagnostics.log({
+        source: 'benchmark',
+        level: winner ? 'success' : 'warn',
+        title: winner
+          ? `پایان اسکن هوشمند — برنده: ${winner.city} (${winner.protocol}:${winner.port}, ${winner.avgLatencyMs}ms)`
+          : 'پایان اسکن هوشمند بدون سرور موفق',
+      });
+
+      return this.currentProgress!;
+    } finally {
+      this.running = false;
+      this.cancelRequested = false;
+    }
+  }
+}
