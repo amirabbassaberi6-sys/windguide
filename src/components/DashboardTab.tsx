@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -35,6 +35,7 @@ import {
   DEFAULT_PROTOCOL_PORTS,
   formatProtocolLabel,
 } from '@shared/presets';
+import { getBestRecommendationForScope } from '@shared/scoring';
 import { computeScanLocationPreview, getCountryLabelFa } from '@shared/serverCatalog';
 import {
   AppSettings,
@@ -46,6 +47,7 @@ import {
   CountryFilterId,
   LocationsResult,
   ScoredRecommendation,
+  ServerHistoryRecord,
   TunnelProbeResult,
   UpdaterStatus,
   WindscribeProtocol,
@@ -56,6 +58,7 @@ interface DashboardTabProps {
   carrier: CarrierDetectionResult;
   vpnStatus: WindscribeStatus;
   locations: LocationsResult;
+  history: ServerHistoryRecord[];
   proLockedCities: string[];
   recommendation: ScoredRecommendation;
   benchmark: BenchmarkProgress | null;
@@ -160,6 +163,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   carrier,
   vpnStatus,
   locations,
+  history,
   proLockedCities,
   recommendation,
   benchmark,
@@ -191,6 +195,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 }) => {
   const [scanMode, setScanMode] = useState<BenchmarkMode>('quick');
   const [scanCountry, setScanCountry] = useState<CountryFilterId>('all');
+  const [connectingCity, setConnectingCity] = useState<string>('');
   const [carrierDrawerOpen, setCarrierDrawerOpen] = useState(false);
   const [extrasOpen, setExtrasOpen] = useState(false);
   const [extrasTab, setExtrasTab] = useState<'guide' | 'manual'>('guide');
@@ -204,6 +209,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   const isScanning = Boolean(benchmark?.active);
   const isPausedConfirm = Boolean(benchmark?.pausedForConfirmation);
   const cliReady = vpnStatus.cliInstalled && vpnStatus.loggedIn;
+
+  useEffect(() => {
+    if (!isConnecting) {
+      setConnectingCity('');
+    }
+  }, [isConnecting]);
 
   const preset = CARRIER_PRESETS[carrier.carrierId];
   const checkedCount = useMemo(() => {
@@ -232,10 +243,6 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     }));
   }, [locations.locations, settings.carrierProfiles, carrier.carrierId, preset.candidateCities]);
 
-  const activeCustomLoc =
-    selectableLocations.find((l) => l.id === customTargetId) ??
-    selectableLocations.find((l) => l.city.toLowerCase() === recommendation.city.toLowerCase()) ??
-    selectableLocations[0];
   const availablePortsForCustomProto = DEFAULT_PROTOCOL_PORTS[customProto] ?? [443];
 
   const quickPreview = useMemo(
@@ -298,6 +305,43 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       updater.phase === 'downloaded' ||
       updater.phase === 'installing');
 
+  const activeTarget = useMemo(
+    () =>
+      getBestRecommendationForScope(
+        carrier.carrierId,
+        scanCountry,
+        recommendation,
+        locations.locations,
+        history,
+        settings,
+        proLockedCities
+      ),
+    [
+      carrier.carrierId,
+      scanCountry,
+      recommendation,
+      locations.locations,
+      history,
+      settings,
+      proLockedCities,
+    ]
+  );
+
+  const activeCustomLoc =
+    selectableLocations.find((l) => l.id === customTargetId) ??
+    selectableLocations.find(
+      (l) => l.connectTarget.toLowerCase() === activeTarget.connectTarget.toLowerCase()
+    ) ??
+    selectableLocations.find((l) => l.city.toLowerCase() === activeTarget.city.toLowerCase()) ??
+    selectableLocations[0];
+
+  const selectedScopeLabel =
+    scanCountry === 'all'
+      ? ''
+      : scanCountry === 'top5'
+        ? '۵ کشور'
+        : getCountryLabelFa(scanCountry);
+
   const handleOrbClick = () => {
     if (isScanning && !isPausedConfirm) {
       onCancelBenchmark();
@@ -308,9 +352,10 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       return;
     }
     if (!cliReady || isConnecting) return;
-    onConnect(recommendation.city, recommendation.protocol, recommendation.port, {
-      connectTarget: recommendation.nickname || recommendation.city,
-      nickname: recommendation.nickname,
+    setConnectingCity(activeTarget.city);
+    onConnect(activeTarget.city, activeTarget.protocol, activeTarget.port, {
+      connectTarget: activeTarget.connectTarget,
+      nickname: activeTarget.nickname,
     });
   };
 
@@ -332,11 +377,11 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
   const activeServerTitle = isConnected
     ? vpnStatus.city || vpnStatus.locationRaw || 'سرور امن'
-    : recommendation.city;
+    : activeTarget.city;
 
   const activeServerSub = isConnected
     ? vpnStatus.nickname || ''
-    : recommendation.nickname || '';
+    : activeTarget.nickname || '';
 
   return (
     <div className="space-y-3.5 pb-6 animate-fade-slide">
@@ -551,6 +596,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               <>
                 <Power className="w-10 h-10 stroke-[2]" />
                 <span className="text-sm font-bold tracking-tight">شروع اتصال</span>
+                {selectedScopeLabel && (
+                  <span className="text-[10px] opacity-85">به {selectedScopeLabel}</span>
+                )}
               </>
             )}
           </button>
@@ -562,13 +610,21 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             {isConnected
               ? `متصل به ${activeServerTitle}`
               : isConnecting
-                ? `در حال اتصال به ${recommendation.city}...`
+                ? `در حال اتصال به ${connectingCity || activeTarget.city}...`
                 : isScanning && !isPausedConfirm
-                  ? 'در حال پیدا کردن بهترین سرور...'
+                  ? selectedScopeLabel
+                    ? `در حال اسکن سرورهای ${selectedScopeLabel}...`
+                    : 'در حال پیدا کردن بهترین سرور...'
                   : `آماده اتصال به ${activeServerTitle}`}
           </h1>
 
           <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
+            {!isConnected && selectedScopeLabel && (
+              <span className="rounded-full bg-blue-600/10 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300 px-3 py-1 font-semibold">
+                {selectedScopeLabel}
+              </span>
+            )}
+
             {activeServerSub && (
               <span className="rounded-full bg-slate-100 dark:bg-white/[0.06] px-3 py-1 font-mono-ltr text-slate-600 dark:text-slate-300">
                 {activeServerSub}
@@ -604,19 +660,28 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               </button>
             )}
 
-            {!isConnected && recommendation.isProven && (
+            {!isConnected && activeTarget.isProven && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 px-3 py-1 font-medium">
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>
-                  کیفیت {getFriendlyQualityLabel(recommendation.stabilityScore)}
-                  {recommendation.avgLatencyMs !== null ? ` • ${recommendation.avgLatencyMs}ms` : ''}
+                  کیفیت {getFriendlyQualityLabel(activeTarget.stabilityScore)}
+                  {activeTarget.avgLatencyMs !== null ? ` • ${activeTarget.avgLatencyMs}ms` : ''}
                 </span>
               </span>
             )}
 
-            {!isConnected && !recommendation.isProven && (
+            {!isConnected && !activeTarget.isProven && activeTarget.isProOnly && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 px-3 py-1 font-medium">
+                <Lock className="w-3 h-3" />
+                <span>نیازمند اشتراک Pro</span>
+              </span>
+            )}
+
+            {!isConnected && !activeTarget.isProven && !activeTarget.isProOnly && (
               <span className="text-slate-500 dark:text-slate-400">
-                پیشنهاد هوشمند برای {carrier.carrierNameFa || preset.nameFa}
+                {selectedScopeLabel
+                  ? `پیشنهاد برای ${carrier.carrierNameFa || preset.nameFa}`
+                  : `پیشنهاد هوشمند برای ${carrier.carrierNameFa || preset.nameFa}`}
               </span>
             )}
           </div>
@@ -689,7 +754,11 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 className="fluent-btn-secondary rounded-full px-5 py-2.5 text-xs font-semibold"
               >
                 <Radar className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <span>پیدا کردن بهترین سرور</span>
+                <span>
+                  {selectedScopeLabel
+                    ? `اسکن ${scanMode === 'quick' ? 'سریع' : 'عمیق'} ${selectedScopeLabel}`
+                    : 'پیدا کردن بهترین سرور'}
+                </span>
               </button>
             )}
 
@@ -739,10 +808,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 key={scope.id}
                 type="button"
                 disabled={isScanning}
-                onClick={() => setScanCountry(scope.id)}
+                onClick={() => {
+                  setScanCountry(scope.id);
+                  setCustomTargetId('');
+                }}
                 className={`rounded-full px-3 py-1 font-medium transition-all ${
                   scanCountry === scope.id
-                    ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
+                    ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300 ring-1 ring-blue-500/30'
                     : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-200'
                 }`}
               >
@@ -753,8 +825,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
           <p className="text-[11px] text-slate-400 dark:text-slate-500">
             {scanMode === 'quick'
-              ? `اسکن سریع: ${quickPreview.locationCount} لوکیشن (حداکثر ${settings.quickScanCount} تا از هر کشور)`
-              : `اسکن عمیق: تمام ${deepPreview.locationCount} لوکیشن + تست سرعت واقعی`}
+              ? `اسکن سریع ${selectedScopeLabel || 'خودکار'}: ${quickPreview.locationCount} لوکیشن (حداکثر ${settings.quickScanCount} تا از هر کشور)`
+              : `اسکن عمیق ${selectedScopeLabel || 'خودکار'}: تمام ${deepPreview.locationCount} لوکیشن + تست سرعت واقعی`}
           </p>
         </div>
       </section>
@@ -934,12 +1006,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                           <button
                             type="button"
                             disabled={isScanning || isConnecting || cand.status === 'pro_locked'}
-                            onClick={() =>
+                            onClick={() => {
+                              setConnectingCity(cand.city);
                               onConnect(cand.city, cand.protocol, cand.port, {
                                 connectTarget: cand.connectTarget,
                                 nickname: cand.nickname,
-                              })
-                            }
+                              });
+                            }}
                             className="rounded-full border border-slate-200 dark:border-white/[0.1] px-3 py-1 text-[11px] font-medium hover:bg-[#2563EB] hover:text-white hover:border-[#2563EB] disabled:opacity-40 transition-colors"
                           >
                             اتصال
@@ -1131,12 +1204,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   <button
                     type="button"
                     disabled={!cliReady || isConnecting || isScanning}
-                    onClick={() =>
+                    onClick={() => {
+                      setConnectingCity(activeCustomLoc.city);
                       onConnect(activeCustomLoc.city, customProto, customPort, {
                         connectTarget: activeCustomLoc.connectTarget,
                         nickname: activeCustomLoc.nickname,
-                      })
-                    }
+                      });
+                    }}
                     className="fluent-btn-primary rounded-xl py-2 px-4 text-xs"
                   >
                     <Play className="w-3.5 h-3.5" />

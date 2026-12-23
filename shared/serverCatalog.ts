@@ -24,38 +24,65 @@ export const TOP5_COUNTRY_IDS: Array<Exclude<CountryFilterId, 'all' | 'top5' | '
 ];
 
 const US_CITY_HINTS = new Set([
+  'anchorage',
   'ashburn',
   'atlanta',
+  'austin',
+  'baltimore',
   'bend',
   'boston',
   'buffalo',
   'charlotte',
   'chicago',
+  'cincinnati',
   'cleveland',
+  'columbus',
   'dallas',
   'denver',
   'detroit',
+  'fremont',
+  'hillsboro',
+  'honolulu',
   'houston',
+  'indianapolis',
   'kansas city',
   'las vegas',
   'los angeles',
   'louisville',
+  'memphis',
+  'mesa',
   'miami',
+  'milwaukee',
+  'minneapolis',
+  'nashville',
   'new jersey',
   'new orleans',
   'new york',
+  'oklahoma city',
+  'omaha',
   'orlando',
   'philadelphia',
   'phoenix',
+  'pittsburgh',
   'portland',
   'raleigh',
+  'sacramento',
   'salt lake city',
+  'san antonio',
+  'san diego',
   'san francisco',
   'san jose',
   'santa clara',
+  'santa monica',
+  'scottsdale',
   'seattle',
   'south bend',
+  'st louis',
+  'st. louis',
+  'st. paul',
   'tampa',
+  'tucson',
+  'tulsa',
   'washington dc',
 ]);
 
@@ -72,8 +99,7 @@ export function classifyLocationCountry(
   const c = city.trim().toLowerCase();
 
   if (
-    r.startsWith('us ') ||
-    r === 'us' ||
+    /^u\.?s\.?(?:\s|-|$)/i.test(r) ||
     r.includes('united states') ||
     r.includes('usa') ||
     US_CITY_HINTS.has(c)

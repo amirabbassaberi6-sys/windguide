@@ -244,7 +244,14 @@ async function performQuickConnect(
     const settings = storage.getSettings();
     const carrierId = carrierDetector.getCurrent().carrierId;
     const target = (options?.connectTarget || city).trim();
-    const country = classifyLocationCountry('', city);
+    const matchedLoc = cliService
+      .getCachedLocations()
+      ?.locations.find(
+        (l) =>
+          l.connectTarget.toLowerCase() === target.toLowerCase() ||
+          l.city.toLowerCase() === city.toLowerCase()
+      );
+    const country = matchedLoc?.country ?? classifyLocationCountry(matchedLoc?.region ?? '', city);
 
     // Clear stale tunnel probe before initiating a new connection
     lastTunnelProbe = null;
