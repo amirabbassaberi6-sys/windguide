@@ -84,7 +84,7 @@ const INITIAL_LOCATIONS: LocationsResult = {
 
 const INITIAL_UPDATER: UpdaterStatus = {
   phase: 'idle',
-  currentVersion: '1.2.0',
+  currentVersion: '1.2.1',
   installMode: 'setup',
   repo: 'amirabbassaberi6-sys/windguide',
   hasSavedToken: false,

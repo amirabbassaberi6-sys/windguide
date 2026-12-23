@@ -377,7 +377,11 @@ function startStatusPolling(): void {
         const wasConnected =
           prev?.state === 'connected' || prev?.state === 'connected_unverified';
         if (wasConnected && next.state === 'disconnected') {
-          void carrierDetector.detect({ force: false, reason: 'interface_change' });
+          void carrierDetector.detect({
+            force: true,
+            reason: 'interface_change',
+            knownVpnStatus: next,
+          });
         }
       }
     })();
@@ -389,7 +393,7 @@ function registerIpcHandlers(): void {
     const vpnStatus = await cliService.getStatus({ quietLog: false });
     const fallbackLocations = getFallbackWindscribeLocations();
     const [carrier, locations] = await Promise.all([
-      carrierDetector.detect({ force: false, reason: 'launch' }),
+      carrierDetector.detect({ force: false, reason: 'launch', knownVpnStatus: vpnStatus }),
       vpnStatus.cliInstalled && vpnStatus.loggedIn
         ? cliService.getLocations(false)
         : Promise.resolve({
@@ -477,6 +481,13 @@ function registerIpcHandlers(): void {
     lastTunnelProbe = null;
     sendToRenderer('event:status-updated', status);
     updateTrayDisplay();
+    if (status.state === 'disconnected') {
+      void carrierDetector.detect({
+        force: true,
+        reason: 'interface_change',
+        knownVpnStatus: status,
+      });
+    }
     return status;
   });
 

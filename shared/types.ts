@@ -49,6 +49,9 @@ export interface CarrierDetectionResult {
   detectedAt: string;
   vpnGuardActive: boolean;
   vpnGuardMessage?: string;
+  connectionLabel?: string;
+  bgpVerified?: boolean;
+  hardwareSimCarrier?: string;
   error?: string;
   fromCache?: boolean;
 }
@@ -74,6 +77,7 @@ export interface WindscribeStatus {
   protocol: string;
   port: number | null;
   assignedIp: string;
+  publicIp?: string;
   firewallState: string;
   dataUsage: string;
   unverifiedTunnel: boolean;

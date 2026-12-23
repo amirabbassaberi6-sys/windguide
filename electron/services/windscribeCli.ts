@@ -376,6 +376,7 @@ export class WindscribeCliService {
     let protocol = '';
     let port: number | null = null;
     let assignedIp = '';
+    let publicIp = '';
     let firewallState = '';
     let dataUsage = '';
     const networkDisruptionWarning =
@@ -455,12 +456,14 @@ export class WindscribeCliService {
 
       // Notice Windscribe v2.20+ prints "IP: 1.2.3.4 (public)" when disconnected and "IP: 203.0.113.5 (VPN)" when connected
       const isPublicIpMarker = /\(public\)/i.test(line);
-      if (isVpnConnectedState && !isPublicIpMarker) {
-        const ipLine = line.match(
-          /^(?:ip|vpn\s*ip|assigned\s*ip|tunnel\s*ip|external\s*ip)\s*:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})/i
-        );
-        if (ipLine && ipLine[1]) {
-          assignedIp = ipLine[1].trim();
+      const ipMatch = line.match(
+        /^(?:ip|vpn\s*ip|assigned\s*ip|tunnel\s*ip|external\s*ip)\s*:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})/i
+      );
+      if (isPublicIpMarker && ipMatch && ipMatch[1]) {
+        publicIp = ipMatch[1].trim();
+      } else if (isVpnConnectedState && !isPublicIpMarker) {
+        if (ipMatch && ipMatch[1]) {
+          assignedIp = ipMatch[1].trim();
         } else if (!assignedIp && /\bip\b/i.test(line)) {
           const fallbackIp = line.match(
             /\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b/
@@ -529,6 +532,7 @@ export class WindscribeCliService {
       protocol,
       port,
       assignedIp,
+      publicIp: publicIp || undefined,
       firewallState,
       dataUsage,
       unverifiedTunnel,

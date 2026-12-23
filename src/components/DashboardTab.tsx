@@ -403,12 +403,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         <div className="fluent-card p-5 flex flex-col justify-between gap-4">
           <div>
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
                 <div className="w-11 h-11 rounded-xl bg-blue-50 text-blue-600 border border-blue-200/80 dark:bg-blue-500/10 dark:text-blue-400 dark:border-blue-500/20 flex items-center justify-center shrink-0">
                   <CarrierIcon className="w-5 h-5" />
                 </div>
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                       اپراتور / شبکه فعال
                     </span>
@@ -421,10 +421,42 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                     >
                       {carrier.isManualOverride ? 'انتخاب دستی' : 'تشخیص خودکار'}
                     </span>
+                    {carrier.bgpVerified && !carrier.isManualOverride && (
+                      <span
+                        title="ASN و مالکیت آی‌پی به‌صورت زنده از جدول BGP / RIPE تایید شده است"
+                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium bg-blue-100 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                      >
+                        <CheckCircle2 className="w-2.5 h-2.5" />
+                        <span>تایید BGP</span>
+                      </span>
+                    )}
                   </div>
-                  <h2 className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">
-                    {preset.nameFa}
+                  <h2
+                    className="text-lg font-bold text-slate-900 dark:text-white mt-0.5 truncate"
+                    title={carrier.carrierNameFa || preset.nameFa}
+                  >
+                    {carrier.carrierNameFa || preset.nameFa}
                   </h2>
+                  {(carrier.connectionLabel || carrier.providerUsed) && (
+                    <div className="mt-1 flex items-center gap-2 flex-wrap text-[11px] text-slate-500 dark:text-slate-400">
+                      {carrier.connectionLabel && (
+                        <span className="inline-flex items-center gap-1 truncate max-w-[220px]">
+                          <Wifi className="w-3 h-3 shrink-0 text-blue-500 dark:text-blue-400" />
+                          <span className="truncate" title={carrier.connectionLabel}>
+                            {carrier.connectionLabel}
+                          </span>
+                        </span>
+                      )}
+                      {carrier.providerUsed && (
+                        <span
+                          className="font-mono-ltr text-[10px] text-slate-400 dark:text-slate-500 truncate max-w-[200px]"
+                          title={`منبع تشخیص: ${carrier.providerUsed}`}
+                        >
+                          {carrier.providerUsed}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
