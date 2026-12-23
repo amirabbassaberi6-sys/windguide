@@ -194,23 +194,85 @@ export function getBestRecommendationForScope(
   proLockedCities: string[]
 ): ScopedConnectTarget {
   const lockedSet = new Set(proLockedCities.map((c) => c.toLowerCase()));
+  const isUnlocked = (loc: WindscribeLocation) =>
+    !loc.isDisabled &&
+    !lockedSet.has(loc.city.toLowerCase()) &&
+    !lockedSet.has(loc.connectTarget.toLowerCase());
+
+  const preferBestLocation = (candidates: WindscribeLocation[]): WindscribeLocation | undefined => {
+    if (candidates.length === 0) return undefined;
+    return [...candidates].sort((a, b) => {
+      if (a.isProOnly !== b.isProOnly) return a.isProOnly ? 1 : -1;
+      if (a.is10Gbps !== b.is10Gbps) return a.is10Gbps ? -1 : 1;
+      return 0;
+    })[0];
+  };
 
   if (countryScope === 'all') {
-    const matchedGlobal = locations.find(
+    const activeUnlocked = locations.filter(isUnlocked);
+    const matchingGlobal = activeUnlocked.filter(
       (l) =>
         l.city.toLowerCase() === globalRecommendation.city.toLowerCase() &&
         (!globalRecommendation.nickname ||
           l.nickname.toLowerCase() === globalRecommendation.nickname.toLowerCase())
     );
-    return {
-      ...globalRecommendation,
-      connectTarget:
-        matchedGlobal?.connectTarget || globalRecommendation.nickname || globalRecommendation.city,
-      country:
-        matchedGlobal?.country ??
-        classifyLocationCountry(matchedGlobal?.region ?? '', globalRecommendation.city),
-      isProOnly: matchedGlobal?.isProOnly ?? false,
-    };
+    const matchedGlobal = preferBestLocation(matchingGlobal);
+    const globalBlockedByLock =
+      lockedSet.has(globalRecommendation.city.toLowerCase()) ||
+      Boolean(globalRecommendation.nickname && lockedSet.has(globalRecommendation.nickname.toLowerCase())) ||
+      (locations.length > 0 && matchingGlobal.length === 0 && locations.some(
+        (l) =>
+          l.city.toLowerCase() === globalRecommendation.city.toLowerCase() &&
+          (!globalRecommendation.nickname ||
+            l.nickname.toLowerCase() === globalRecommendation.nickname.toLowerCase())
+      ));
+
+    if (!globalBlockedByLock) {
+      return {
+        ...globalRecommendation,
+        nickname: matchedGlobal?.nickname || globalRecommendation.nickname,
+        connectTarget:
+          matchedGlobal?.connectTarget || globalRecommendation.nickname || globalRecommendation.city,
+        country:
+          matchedGlobal?.country ??
+          classifyLocationCountry(matchedGlobal?.region ?? '', globalRecommendation.city),
+        isProOnly: matchedGlobal?.isProOnly ?? false,
+      };
+    }
+
+    const bestAlt = preferBestLocation(activeUnlocked);
+    if (bestAlt) {
+      const customProfile = settings.carrierProfiles[carrierId] ?? CARRIER_PRESETS[carrierId];
+      const chosenProto =
+        customProfile.priorityProtocols[0] ??
+        CARRIER_PRESETS[carrierId].priorityProtocols[0] ?? {
+          protocol: 'wireguard' as WindscribeProtocol,
+          port: 443,
+        };
+      return {
+        carrierId,
+        city: bestAlt.city,
+        nickname: bestAlt.nickname || undefined,
+        connectTarget: bestAlt.connectTarget,
+        country: bestAlt.country,
+        isProOnly: bestAlt.isProOnly,
+        protocol: chosenProto.protocol,
+        port: chosenProto.port,
+        assignedIp: '',
+        avgLatencyMs: null,
+        connectTimeMs: null,
+        stabilityScore: 0,
+        scoreBreakdown: {
+          total: 0,
+          successPts: 0,
+          latencyPts: 0,
+          recencyPts: 0,
+          feedbackPts: 5,
+          successRatePct: 0,
+        },
+        isProven: false,
+      };
+    }
   }
 
   const scopedLocs = locations.filter(
@@ -218,29 +280,34 @@ export function getBestRecommendationForScope(
       !loc.isDisabled &&
       matchesCountryFilter(loc.country, countryScope)
   );
-  const unlockedScoped = scopedLocs.filter(
-    (loc) =>
-      !lockedSet.has(loc.city.toLowerCase()) &&
-      !lockedSet.has(loc.connectTarget.toLowerCase())
-  );
-  const pool = unlockedScoped.length > 0 ? unlockedScoped : scopedLocs;
+  // Strictly exclude proLockedCities (never silently fall back to runtime-locked servers)
+  const pool = scopedLocs.filter(isUnlocked);
 
-  // 1. Check proven history records strictly matching a location inside this countryScope
+  // 1. Check proven history records strictly matching an unlocked location inside this countryScope
   const provenInScope = history
     .filter((r) => {
       if (r.carrierId !== carrierId || r.successCount <= 0) return false;
       if (lockedSet.has(r.city.toLowerCase())) return false;
       if (r.nickname && lockedSet.has(r.nickname.toLowerCase())) return false;
-      const locMatch = pool.find(
+      const locMatches = pool.filter(
         (l) =>
           l.city.toLowerCase() === r.city.toLowerCase() &&
           (!r.nickname || l.nickname.toLowerCase() === r.nickname.toLowerCase())
       );
-      if (locMatch) return true;
+      if (locMatches.length > 0) return true;
       const recCountry = r.country ?? classifyLocationCountry('', r.city);
-      return pool.length === 0 && matchesCountryFilter(recCountry, countryScope);
+      return scopedLocs.length === 0 && matchesCountryFilter(recCountry, countryScope);
     })
-    .map((record) => ({ record, breakdown: computeStabilityScore(record) }))
+    .map((record) => {
+      const matchedLoc = preferBestLocation(
+        pool.filter(
+          (l) =>
+            l.city.toLowerCase() === record.city.toLowerCase() &&
+            (!record.nickname || l.nickname.toLowerCase() === record.nickname.toLowerCase())
+        )
+      );
+      return { record, matchedLoc, breakdown: computeStabilityScore(record) };
+    })
     .sort((a, b) => {
       if (b.breakdown.total !== a.breakdown.total) return b.breakdown.total - a.breakdown.total;
       return (a.record.avgLatencyMs ?? 9999) - (b.record.avgLatencyMs ?? 9999);
@@ -248,11 +315,7 @@ export function getBestRecommendationForScope(
 
   if (provenInScope.length > 0) {
     const top = provenInScope[0];
-    const matchedLoc = pool.find(
-      (l) =>
-        l.city.toLowerCase() === top.record.city.toLowerCase() &&
-        (!top.record.nickname || l.nickname.toLowerCase() === top.record.nickname.toLowerCase())
-    );
+    const matchedLoc = top.matchedLoc;
     return {
       carrierId,
       city: matchedLoc?.city ?? top.record.city,
@@ -285,13 +348,7 @@ export function getBestRecommendationForScope(
     port: 443,
   };
 
-  const sortedPool = [...pool].sort((a, b) => {
-    if (a.isProOnly !== b.isProOnly) return a.isProOnly ? 1 : -1;
-    if (a.is10Gbps !== b.is10Gbps) return a.is10Gbps ? -1 : 1;
-    return 0;
-  });
-
-  const bestLoc = sortedPool[0];
+  const bestLoc = preferBestLocation(pool);
   if (bestLoc) {
     return {
       carrierId,
@@ -300,6 +357,34 @@ export function getBestRecommendationForScope(
       connectTarget: bestLoc.connectTarget,
       country: bestLoc.country,
       isProOnly: bestLoc.isProOnly,
+      protocol: chosenProto.protocol,
+      port: chosenProto.port,
+      assignedIp: '',
+      avgLatencyMs: null,
+      connectTimeMs: null,
+      stabilityScore: 0,
+      scoreBreakdown: {
+        total: 0,
+        successPts: 0,
+        latencyPts: 0,
+        recencyPts: 0,
+        feedbackPts: 5,
+        successRatePct: 0,
+      },
+      isProven: false,
+    };
+  }
+
+  // If locations existed in scope but ALL are locked by runtime proLockedCities, return empty/locked target
+  if (scopedLocs.length > 0) {
+    const emptyCountry: Exclude<CountryFilterId, 'all' | 'top5'> =
+      countryScope === 'all' || countryScope === 'top5' ? 'other' : countryScope;
+    return {
+      carrierId,
+      city: '',
+      connectTarget: '',
+      country: emptyCountry,
+      isProOnly: true,
       protocol: chosenProto.protocol,
       port: chosenProto.port,
       assignedIp: '',
@@ -327,9 +412,12 @@ export function getBestRecommendationForScope(
     nl: { city: 'Amsterdam', country: 'nl' },
     jp: { city: 'Tokyo', country: 'jp' },
     uk: { city: 'London', country: 'uk' },
-    other: { city: 'Frankfurt', country: 'de' },
+    other: { city: '', country: 'other' },
   };
-  const fallback = countryScope === 'top5' ? fallbackByCountry.de : fallbackByCountry[countryScope];
+  const fallback =
+    countryScope === 'top5' || countryScope === 'all'
+      ? fallbackByCountry.de
+      : fallbackByCountry[countryScope];
 
   return {
     carrierId,

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -55,6 +55,8 @@ interface SettingsTabProps {
   onOpenExternalUrl: (url: string) => Promise<void>;
 }
 
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   settings,
   updater,
@@ -78,6 +80,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [cliTestResult, setCliTestResult] = useState<CliTestResult | null>(null);
 
   const [repoDraft, setRepoDraft] = useState(settings.updateRepo);
+  const [repoError, setRepoError] = useState('');
   const [tokenDraft, setTokenDraft] = useState('');
   const [showTokenPanel, setShowTokenPanel] = useState(false);
   const [savingToken, setSavingToken] = useState(false);
@@ -91,6 +94,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [newPort, setNewPort] = useState<number>(443);
   const [livePorts, setLivePorts] = useState<number[]>(DEFAULT_PROTOCOL_PORTS.wireguard);
   const [loadingPorts, setLoadingPorts] = useState(false);
+  const portsSeqRef = useRef(0);
 
   const [confirmReset, setConfirmReset] = useState(false);
 
@@ -100,6 +104,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   useEffect(() => {
     setRepoDraft(settings.updateRepo);
+    setRepoError('');
   }, [settings.updateRepo]);
 
   useEffect(() => {
@@ -116,6 +121,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     const picked = await onPickCliPath();
     if (picked) {
       setCliPathDraft(picked);
+      setCliTestResult(null);
       await onUpdateSettings({ cliPath: picked });
     }
   };
@@ -213,15 +219,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   };
 
   const handleLoadCliPorts = async (proto: WindscribeProtocol) => {
+    const seq = ++portsSeqRef.current;
     setLoadingPorts(true);
     try {
       const ports = await onFetchPorts(proto);
+      if (seq !== portsSeqRef.current) return;
       setLivePorts(ports);
       if (ports.length > 0 && !ports.includes(newPort)) {
         setNewPort(ports[0]);
       }
     } finally {
-      setLoadingPorts(false);
+      if (seq === portsSeqRef.current) {
+        setLoadingPorts(false);
+      }
     }
   };
 
@@ -244,12 +254,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
+  const handleDeleteToken = async () => {
+    setSavingToken(true);
+    try {
+      await onSaveUpdateToken(null);
+    } finally {
+      setSavingToken(false);
+    }
+  };
+
   const handleSaveRepo = async () => {
     const clean = repoDraft.trim();
-    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(clean)) {
-      await onUpdateSettings({ updateRepo: clean });
+    if (GITHUB_REPO_RE.test(clean)) {
+      setRepoError('');
+      if (clean !== settings.updateRepo) {
+        await onUpdateSettings({ updateRepo: clean });
+      }
     } else {
-      setRepoDraft(settings.updateRepo);
+      setRepoError('فرمت نامعتبر است؛ از الگوی owner/repo استفاده کنید.');
     }
   };
 
@@ -260,12 +282,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     max: number,
     setter: (v: string) => void
   ) => {
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isNaN(parsed)) {
+    const trimmed = raw.trim();
+    const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+    if (!Number.isFinite(parsed)) {
       setter(String(settings[field]));
       return;
     }
-    const clamped = Math.max(min, Math.min(max, parsed));
+    const clamped = Math.max(min, Math.min(max, Math.round(parsed)));
     setter(String(clamped));
     if (clamped !== settings[field]) {
       void onUpdateSettings({ [field]: clamped });
@@ -303,8 +326,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               {updater.checkedAt && (
                 <>
                   <span>•</span>
-                  <span className="font-mono-ltr text-[11px]">
-                    آخرین بررسی: {new Date(updater.checkedAt).toLocaleTimeString('en-GB', { hour12: false })}
+                  <span className="text-[11px]">
+                    آخرین بررسی:{' '}
+                    <span className="font-mono-ltr">
+                      {new Date(updater.checkedAt).toLocaleTimeString('en-GB', { hour12: false })}
+                    </span>
                   </span>
                 </>
               )}
@@ -488,14 +514,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             type="button"
             role="switch"
             aria-checked={settings.autoCheckUpdates}
+            aria-label="بررسی خودکار آپدیت هنگام باز شدن برنامه"
             onClick={() => void onUpdateSettings({ autoCheckUpdates: !settings.autoCheckUpdates })}
             className={`relative w-11 h-6 rounded-full transition-colors ${
               settings.autoCheckUpdates ? 'bg-[#2563EB]' : 'bg-slate-300 dark:bg-slate-700'
             }`}
           >
             <span
-              className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
-                settings.autoCheckUpdates ? 'right-0.5' : 'right-[22px]'
+              className={`absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform duration-150 ${
+                settings.autoCheckUpdates ? 'translate-x-0' : '-translate-x-5'
               }`}
             />
           </button>
@@ -522,22 +549,40 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                <label
+                  htmlFor="settings-update-repo"
+                  className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                >
                   نام ریپوزیتوری (owner/repo)
                 </label>
                 <input
+                  id="settings-update-repo"
                   type="text"
                   value={repoDraft}
-                  onChange={(e) => setRepoDraft(e.target.value)}
+                  onChange={(e) => {
+                    setRepoDraft(e.target.value);
+                    if (repoError) setRepoError('');
+                  }}
                   onBlur={() => void handleSaveRepo()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleSaveRepo();
+                  }}
                   placeholder="amirabbassaberi6-sys/windguide"
-                  className="fluent-input w-full font-mono-ltr text-xs text-left"
+                  className={`fluent-input w-full font-mono-ltr text-xs text-left ${
+                    repoError ? 'border-rose-500 focus:border-rose-500' : ''
+                  }`}
                 />
+                {repoError && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1">{repoError}</p>
+                )}
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] text-slate-500 dark:text-slate-400">
+                  <label
+                    htmlFor="settings-github-token"
+                    className="text-[11px] text-slate-500 dark:text-slate-400"
+                  >
                     توکن گیت‌هاب (فقط برای ریپوی خصوصی Private)
                   </label>
                   {updater.hasSavedToken && (
@@ -548,6 +593,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </div>
                 <div className="flex gap-1.5">
                   <input
+                    id="settings-github-token"
                     type="password"
                     value={tokenDraft}
                     onChange={(e) => setTokenDraft(e.target.value)}
@@ -564,14 +610,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     onClick={() => void handleSaveToken()}
                     className="fluent-btn-primary py-1.5 px-3 text-xs"
                   >
-                    ذخیره
+                    {savingToken ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'ذخیره'}
                   </button>
                   {updater.hasSavedToken && (
                     <button
                       type="button"
                       disabled={savingToken}
-                      onClick={() => void onSaveUpdateToken(null)}
+                      onClick={() => void handleDeleteToken()}
                       title="حذف توکن"
+                      aria-label="حذف توکن گیت‌هاب"
                       className="fluent-btn-secondary py-1.5 px-2.5 text-xs hover:text-rose-500"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -606,8 +653,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
+            aria-label="مسیر فایل windscribe-cli.exe"
             value={cliPathDraft}
-            onChange={(e) => setCliPathDraft(e.target.value)}
+            onChange={(e) => {
+              setCliPathDraft(e.target.value);
+              if (cliTestResult) setCliTestResult(null);
+            }}
             onBlur={handleSaveCliPath}
             placeholder="C:\Program Files\Windscribe\windscribe-cli.exe"
             className="fluent-input flex-1 min-w-[260px] font-mono-ltr text-xs text-left"
@@ -715,14 +766,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               type="button"
               role="switch"
               aria-checked={settings.minimizeToTray}
+              aria-label="انتقال به System Tray هنگام بستن"
               onClick={() => void onUpdateSettings({ minimizeToTray: !settings.minimizeToTray })}
               className={`relative w-11 h-6 rounded-full transition-colors ${
                 settings.minimizeToTray ? 'bg-[#2563EB]' : 'bg-slate-300 dark:bg-slate-700'
               }`}
             >
               <span
-                className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
-                  settings.minimizeToTray ? 'right-0.5' : 'right-[22px]'
+                className={`absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform duration-150 ${
+                  settings.minimizeToTray ? 'translate-x-0' : '-translate-x-5'
                 }`}
               />
             </button>
@@ -732,24 +784,21 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <div className="fluent-card p-5 space-y-3.5">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white">پارامترهای اسکن هوشمند</h2>
 
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-3 gap-2.5 items-end">
             <div>
-              <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+              <label
+                htmlFor="settings-scan-timeout"
+                className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1 whitespace-nowrap"
+              >
                 تایم‌اوت اتصال (ثانیه)
               </label>
               <input
+                id="settings-scan-timeout"
                 type="number"
                 min={8}
                 max={30}
                 value={timeoutDraft}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setTimeoutDraft(v);
-                  const num = Number.parseInt(v, 10);
-                  if (num >= 8 && num <= 30 && String(num) === v.trim()) {
-                    void onUpdateSettings({ scanConnectTimeoutSec: num });
-                  }
-                }}
+                onChange={(e) => setTimeoutDraft(e.target.value)}
                 onBlur={() =>
                   commitScanNumber('scanConnectTimeoutSec', timeoutDraft, 8, 30, setTimeoutDraft)
                 }
@@ -758,43 +807,40 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     commitScanNumber('scanConnectTimeoutSec', timeoutDraft, 8, 30, setTimeoutDraft);
                   }
                 }}
-                className="fluent-input w-full font-mono-ltr text-center text-xs"
+                className="fluent-input w-full h-[34px] font-mono-ltr text-center text-xs"
               />
             </div>
 
             <div>
-              <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                سقف لوکیشن در هر کشور (اسکن سریع)
+              <label
+                htmlFor="settings-quick-count"
+                className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1 whitespace-nowrap"
+              >
+                سقف اسکن سریع (کشور)
               </label>
               <input
+                id="settings-quick-count"
                 type="number"
                 min={1}
                 max={25}
                 value={quickDraft}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setQuickDraft(v);
-                  const num = Number.parseInt(v, 10);
-                  if (num >= 1 && num <= 25 && String(num) === v.trim()) {
-                    void onUpdateSettings({ quickScanCount: num });
-                  }
-                }}
+                onChange={(e) => setQuickDraft(e.target.value)}
                 onBlur={() => commitScanNumber('quickScanCount', quickDraft, 1, 25, setQuickDraft)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     commitScanNumber('quickScanCount', quickDraft, 1, 25, setQuickDraft);
                   }
                 }}
-                className="fluent-input w-full font-mono-ltr text-center text-xs"
+                className="fluent-input w-full h-[34px] font-mono-ltr text-center text-xs"
               />
             </div>
 
             <div>
-              <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+              <div className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1 whitespace-nowrap">
                 محدوده اسکن عمیق
-              </label>
-              <div className="fluent-input w-full text-center text-xs font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30">
-                تمام لوکیشن‌های کشور
+              </div>
+              <div className="fluent-input w-full h-[34px] flex items-center justify-center whitespace-nowrap text-center text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30">
+                تمام لوکیشن‌ها
               </div>
             </div>
           </div>
@@ -856,6 +902,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <div className="flex gap-1.5">
               <input
                 type="text"
+                aria-label="افزودن شهر اولویت‌دار"
                 value={newCityInput}
                 onChange={(e) => setNewCityInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -893,6 +940,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       onClick={() => void handleMoveCity(idx, -1)}
                       className="p-1 text-slate-400 hover:text-blue-500 disabled:opacity-30"
                       title="اولویت بالاتر"
+                      aria-label={`افزایش اولویت ${city}`}
                     >
                       <ArrowUp className="w-3 h-3" />
                     </button>
@@ -902,6 +950,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       onClick={() => void handleMoveCity(idx, 1)}
                       className="p-1 text-slate-400 hover:text-blue-500 disabled:opacity-30"
                       title="اولویت پایین‌تر"
+                      aria-label={`کاهش اولویت ${city}`}
                     >
                       <ArrowDown className="w-3 h-3" />
                     </button>
@@ -911,6 +960,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       onClick={() => void handleRemoveCity(city)}
                       className="p-1 text-slate-400 hover:text-rose-500 disabled:opacity-30"
                       title="حذف شهر"
+                      aria-label={`حذف ${city}`}
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -939,9 +989,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <div className="flex gap-1.5">
               <select
+                aria-label="انتخاب پروتکل اولویت‌دار"
                 value={newProto}
                 onChange={(e) => {
                   const p = e.target.value as WindscribeProtocol;
+                  portsSeqRef.current += 1;
+                  setLoadingPorts(false);
                   setNewProto(p);
                   const defaults = DEFAULT_PROTOCOL_PORTS[p] ?? [443];
                   setLivePorts(defaults);
@@ -957,6 +1010,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </select>
 
               <select
+                aria-label="انتخاب پورت اولویت‌دار"
                 value={newPort}
                 onChange={(e) => setNewPort(Number(e.target.value))}
                 className="fluent-input w-24 text-xs font-mono-ltr"
@@ -997,6 +1051,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       onClick={() => void handleMoveProtocolPort(idx, -1)}
                       className="p-1 text-slate-400 hover:text-blue-500 disabled:opacity-30"
                       title="اولویت بالاتر"
+                      aria-label={`افزایش اولویت ${item.protocol}:${item.port}`}
                     >
                       <ArrowUp className="w-3 h-3" />
                     </button>
@@ -1006,6 +1061,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       onClick={() => void handleMoveProtocolPort(idx, 1)}
                       className="p-1 text-slate-400 hover:text-blue-500 disabled:opacity-30"
                       title="اولویت پایین‌تر"
+                      aria-label={`کاهش اولویت ${item.protocol}:${item.port}`}
                     >
                       <ArrowDown className="w-3 h-3" />
                     </button>
@@ -1015,6 +1071,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       onClick={() => void handleRemoveProtocolPort(idx)}
                       className="p-1 text-slate-400 hover:text-rose-500 disabled:opacity-30"
                       title="حذف"
+                      aria-label={`حذف ${item.protocol}:${item.port}`}
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>

@@ -13,12 +13,14 @@ import {
 } from 'lucide-react';
 import { CARRIER_ORDER, CARRIER_PRESETS, formatProtocolLabel } from '@shared/presets';
 import { computeStabilityScore } from '@shared/scoring';
-import { CarrierId, ServerHistoryRecord, WindscribeProtocol } from '@shared/types';
+import { CarrierId, ServerHistoryRecord, WindscribeLocation, WindscribeProtocol } from '@shared/types';
 
 interface RankingsTabProps {
   activeCarrierId: CarrierId;
   history: ServerHistoryRecord[];
+  locations: WindscribeLocation[];
   proLockedCities: string[];
+  cliReady: boolean;
   busy: boolean;
   onConnect: (
     city: string,
@@ -50,7 +52,9 @@ function formatRelativeTimeFa(iso: string | null): string {
 export const RankingsTab: React.FC<RankingsTabProps> = ({
   activeCarrierId,
   history,
+  locations,
   proLockedCities,
+  cliReady,
   busy,
   onConnect,
   onDeleteRecord,
@@ -167,6 +171,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
         <div className="flex items-center gap-2 text-xs">
           <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
           <select
+            aria-label="مرتب‌سازی تاریخچه"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as SortKey)}
             className="fluent-input py-1.5 px-2.5 text-xs"
@@ -225,6 +230,19 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                       : score.total >= 45
                         ? 'bg-amber-500'
                         : 'bg-rose-500';
+                  const cityLower = rec.city.toLowerCase();
+                  const nickLower = (rec.nickname ?? '').toLowerCase();
+                  const cityMatches = locations.filter(
+                    (loc) => !loc.isDisabled && loc.city.toLowerCase() === cityLower
+                  );
+                  const matchedLoc = nickLower
+                    ? cityMatches.find((loc) => loc.nickname.toLowerCase() === nickLower)
+                    : [...cityMatches].sort((a, b) => {
+                        if (a.isProOnly !== b.isProOnly) return a.isProOnly ? 1 : -1;
+                        if (a.is10Gbps !== b.is10Gbps) return a.is10Gbps ? -1 : 1;
+                        return 0;
+                      })[0];
+                  const connectTarget = matchedLoc?.connectTarget || rec.nickname || rec.city;
 
                   return (
                     <tr
@@ -235,7 +253,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                         {index + 1}
                       </td>
                       <td className="px-3 py-3">
-                        <div className="flex items-center gap-1.5 flex-wrap">
+                        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
                           <span className="font-mono-ltr font-bold text-slate-900 dark:text-white">
                             {rec.city}
                           </span>
@@ -245,7 +263,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                             </span>
                           )}
                           {rec.isFavoriteIp && (
-                            <span title="آی‌پی ذخیره‌شده (Favorite)">
+                            <span title="آی‌پی ذخیره‌شده (Favorite)" className="shrink-0">
                               <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
                             </span>
                           )}
@@ -273,6 +291,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                               onClick={() => onCopyText(rec.assignedIp, 'آی‌پی')}
                               className="text-slate-400 hover:text-blue-500"
                               title="کپی آی‌پی"
+                              aria-label="کپی آی‌پی"
                             >
                               <Copy className="w-3 h-3" />
                             </button>
@@ -334,14 +353,14 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={!cliReady || busy}
                             onClick={() =>
                               onConnect(rec.city, rec.protocol, rec.port, {
-                                connectTarget: rec.nickname || rec.city,
-                                nickname: rec.nickname,
+                                connectTarget,
+                                nickname: matchedLoc?.nickname || rec.nickname,
                               })
                             }
-                            className="inline-flex items-center gap-1 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-2.5 py-1 text-[11px] font-medium disabled:opacity-40 transition-colors"
+                            className="inline-flex items-center gap-1 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-2.5 py-1 text-[11px] font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                           >
                             <Play className="w-3 h-3" />
                             <span>اتصال</span>
@@ -350,6 +369,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                             type="button"
                             onClick={() => onDeleteRecord(rec.id)}
                             title="حذف این رکورد"
+                            aria-label="حذف این رکورد"
                             className="p-1.5 rounded-md text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors"
                           >
                             <Trash2 className="w-3.5 h-3.5" />

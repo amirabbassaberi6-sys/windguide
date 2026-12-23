@@ -16,7 +16,11 @@ export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => 
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 max-w-md pointer-events-none">
+    <div
+      className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 max-w-md pointer-events-none"
+      aria-live="polite"
+      aria-relevant="additions"
+    >
       {toasts.map((toast) => {
         const styleMap = {
           success:
@@ -36,6 +40,8 @@ export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => 
         return (
           <div
             key={toast.id}
+            role={toast.type === 'error' ? 'alert' : 'status'}
+            aria-live={toast.type === 'error' ? 'assertive' : 'polite'}
             className={`pointer-events-auto animate-fade-slide flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-lg backdrop-blur-md ${styleMap}`}
           >
             <Icon className="w-4 h-4 shrink-0 mt-0.5" />

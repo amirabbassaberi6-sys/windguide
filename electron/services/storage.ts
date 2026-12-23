@@ -121,20 +121,24 @@ function mergeSettings(
         if (legacyS || legacyR) {
           const combinedCities: string[] = [];
           const seenCity = new Set<string>();
-          for (const c of [...(legacyS?.candidateCities ?? []), ...(legacyR?.candidateCities ?? [])]) {
-            const lower = c.toLowerCase();
+          for (const c of [...(Array.isArray(legacyS?.candidateCities) ? legacyS.candidateCities : []), ...(Array.isArray(legacyR?.candidateCities) ? legacyR.candidateCities : [])]) {
+            if (typeof c !== 'string' || !c.trim()) continue;
+            const trimmed = c.trim();
+            const lower = trimmed.toLowerCase();
             if (!seenCity.has(lower)) {
               seenCity.add(lower);
-              combinedCities.push(c);
+              combinedCities.push(trimmed);
             }
           }
           const combinedProtos: AppSettings['carrierProfiles']['other']['priorityProtocols'] = [];
           const seenProto = new Set<string>();
-          for (const p of [...(legacyS?.priorityProtocols ?? []), ...(legacyR?.priorityProtocols ?? [])]) {
+          for (const p of [...(Array.isArray(legacyS?.priorityProtocols) ? legacyS.priorityProtocols : []), ...(Array.isArray(legacyR?.priorityProtocols) ? legacyR.priorityProtocols : [])]) {
+            if (!p || typeof p !== 'object' || typeof p.protocol !== 'string' || typeof p.port !== 'number') continue;
+            if (!VALID_PROTOCOLS.has(p.protocol as WindscribeProtocol) || !Number.isInteger(p.port) || p.port < 1 || p.port > 65535) continue;
             const k = `${p.protocol}:${p.port}`;
             if (!seenProto.has(k)) {
               seenProto.add(k);
-              combinedProtos.push(p);
+              combinedProtos.push({ protocol: p.protocol as WindscribeProtocol, port: p.port });
             }
           }
           incoming = {
@@ -144,10 +148,13 @@ function mergeSettings(
         }
       }
 
-      if (incoming) {
+      if (incoming && typeof incoming === 'object') {
+        const validCities = Array.isArray(incoming.candidateCities)
+          ? incoming.candidateCities.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
+          : [];
         let cities =
-          Array.isArray(incoming.candidateCities) && incoming.candidateCities.length > 0
-            ? [...incoming.candidateCities]
+          validCities.length > 0
+            ? [...validCities]
             : [...defaultProfiles[cid].candidateCities];
 
         // On upgrade from v1 -> v2+, append newly introduced priority cities (US/DE/NL/JP/UK) cleanly
@@ -161,10 +168,26 @@ function mergeSettings(
           }
         }
 
+        const validProtos = Array.isArray(incoming.priorityProtocols)
+          ? incoming.priorityProtocols.filter(
+              (p): p is AppSettings['carrierProfiles']['other']['priorityProtocols'][number] =>
+                Boolean(
+                  p &&
+                    typeof p === 'object' &&
+                    typeof p.protocol === 'string' &&
+                    VALID_PROTOCOLS.has(p.protocol as WindscribeProtocol) &&
+                    typeof p.port === 'number' &&
+                    Number.isInteger(p.port) &&
+                    p.port >= 1 &&
+                    p.port <= 65535
+                )
+            )
+          : [];
+
         mergedProfiles[cid] = {
           priorityProtocols:
-            Array.isArray(incoming.priorityProtocols) && incoming.priorityProtocols.length > 0
-              ? incoming.priorityProtocols
+            validProtos.length > 0
+              ? validProtos
               : defaultProfiles[cid].priorityProtocols,
           candidateCities: cities,
         };
@@ -187,6 +210,8 @@ function mergeSettings(
     }
   }
 
+  const cleanRepo = typeof raw.updateRepo === 'string' ? raw.updateRepo.trim() : '';
+
   return {
     cliPath: typeof raw.cliPath === 'string' ? raw.cliPath : defaults.cliPath,
     theme: raw.theme === 'light' ? 'light' : 'dark',
@@ -194,30 +219,37 @@ function mergeSettings(
       typeof raw.minimizeToTray === 'boolean' ? raw.minimizeToTray : defaults.minimizeToTray,
     scanConnectTimeoutSec:
       typeof raw.scanConnectTimeoutSec === 'number' &&
+      Number.isFinite(raw.scanConnectTimeoutSec) &&
       raw.scanConnectTimeoutSec >= 6 &&
       raw.scanConnectTimeoutSec <= 45
-        ? raw.scanConnectTimeoutSec
+        ? Math.round(raw.scanConnectTimeoutSec)
         : defaults.scanConnectTimeoutSec,
     quickScanCount:
-      typeof raw.quickScanCount === 'number' && raw.quickScanCount >= 1 && raw.quickScanCount <= 25
+      typeof raw.quickScanCount === 'number' &&
+      Number.isFinite(raw.quickScanCount) &&
+      raw.quickScanCount >= 1 &&
+      raw.quickScanCount <= 25
         ? migrateQuickCap && raw.quickScanCount === 3
           ? 10
-          : raw.quickScanCount
+          : Math.round(raw.quickScanCount)
         : defaults.quickScanCount,
     deepScanCount:
-      typeof raw.deepScanCount === 'number' && raw.deepScanCount >= 1 && raw.deepScanCount <= 30
-        ? raw.deepScanCount
+      typeof raw.deepScanCount === 'number' &&
+      Number.isFinite(raw.deepScanCount) &&
+      raw.deepScanCount >= 1 &&
+      raw.deepScanCount <= 30
+        ? Math.round(raw.deepScanCount)
         : defaults.deepScanCount,
     carrierProfiles: mergedProfiles,
     checkedGuiTips,
     autoCheckUpdates:
       typeof raw.autoCheckUpdates === 'boolean' ? raw.autoCheckUpdates : defaults.autoCheckUpdates,
     updateRepo:
-      typeof raw.updateRepo === 'string' && raw.updateRepo.trim().includes('/')
-        ? raw.updateRepo.trim()
-        : defaults.updateRepo,
+      GITHUB_REPO_REGEX.test(cleanRepo) ? cleanRepo : defaults.updateRepo,
   };
 }
+
+export const GITHUB_REPO_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const VALID_PROTOCOLS = new Set<WindscribeProtocol>([
   'wireguard',
@@ -227,6 +259,10 @@ const VALID_PROTOCOLS = new Set<WindscribeProtocol>([
   'stealth',
   'wstunnel',
 ]);
+
+function stripUtf8Bom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
 
 function toNonNegInt(val: unknown): number {
   return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
@@ -293,12 +329,22 @@ function sanitizeHistoryRecord(raw: unknown): ServerHistoryRecord | null {
 }
 
 function appendUniqueIp(existing: string[] | undefined, ip: string | undefined): string[] {
-  const list = Array.isArray(existing) ? [...existing] : [];
-  const clean = (ip ?? '').trim();
-  if (clean && !list.includes(clean)) {
-    list.unshift(clean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushUnique = (val: string | undefined) => {
+    const clean = typeof val === 'string' ? val.trim() : '';
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  pushUnique(ip);
+  if (Array.isArray(existing)) {
+    for (const item of existing) {
+      pushUnique(item);
+      if (out.length >= 25) break;
+    }
   }
-  return list.slice(0, 25);
+  return out.slice(0, 25);
 }
 
 async function atomicRenameWithRetry(tmpPath: string, targetPath: string): Promise<void> {
@@ -346,69 +392,117 @@ export class AtomicJsonStorage {
     if (this.initialized) return this.state;
 
     await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+
+    let rawText: string | null = null;
     try {
-      const rawText = await fs.readFile(this.filePath, 'utf-8');
-      const parsed = JSON.parse(rawText) as Partial<PersistedState>;
-      const fromVersion = parsed.schemaVersion ?? 1;
-      const isV1Upgrade = fromVersion < 2;
-      const needsPersist = fromVersion < SCHEMA_VERSION;
-
-      const byId = new Map<string, ServerHistoryRecord>();
-      if (Array.isArray(parsed.history)) {
-        for (const rec of parsed.history) {
-          const clean = sanitizeHistoryRecord(rec);
-          if (!clean) continue;
-          const prev = byId.get(clean.id);
-          byId.set(clean.id, prev ? mergeHistoryRecords(prev, clean) : clean);
-        }
-      }
-      const hydratedHistory = Array.from(byId.values());
-
-      const manualCarrierOverride = normalizeCarrierId(parsed.manualCarrierOverride);
-
-      let lastDetectedCarrier: CarrierDetectionResult | null = null;
-      if (parsed.lastDetectedCarrier && typeof parsed.lastDetectedCarrier === 'object') {
-        const rawLast = parsed.lastDetectedCarrier;
-        const normCarrier = normalizeCarrierId(rawLast.carrierId) ?? 'other';
-        const normAuto = normalizeCarrierId(rawLast.autoDetectedCarrierId) ?? 'other';
-        lastDetectedCarrier = {
-          ...rawLast,
-          carrierId: normCarrier,
-          autoDetectedCarrierId: normAuto,
-          carrierNameFa:
-            normCarrier === 'samantel_rightel'
-              ? 'سامانتل / رایتل'
-              : rawLast.carrierNameFa,
-        };
-      }
-
-      this.state = {
-        schemaVersion: SCHEMA_VERSION,
-        settings: mergeSettings(parsed.settings, isV1Upgrade, fromVersion < 4),
-        history: hydratedHistory,
-        proLockedCities: Array.isArray(parsed.proLockedCities)
-          ? Array.from(new Set(parsed.proLockedCities.filter((x): x is string => typeof x === 'string')))
-          : [],
-        lastDetectedCarrier,
-        manualCarrierOverride,
-        encryptedGithubToken:
-          typeof parsed.encryptedGithubToken === 'string' ? parsed.encryptedGithubToken : undefined,
-      };
-
-      if (needsPersist) {
-        await this.persist();
-      }
+      rawText = await fs.readFile(this.filePath, 'utf-8');
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'ENOENT') {
-        try {
-          await fs.copyFile(this.filePath, `${this.filePath}.corrupt.${Date.now()}.bak`);
-        } catch {
-          // ignore backup error
-        }
+      if (code === 'ENOENT') {
+        this.state = createInitialState();
+        await this.persistState(this.state);
+        this.initialized = true;
+        return this.state;
+      }
+      // Transient Windows lock / permission / IO error: DO NOT wipe user data!
+      throw err;
+    }
+
+    let parsedRaw: unknown;
+    let corruptFile = false;
+    try {
+      parsedRaw = JSON.parse(stripUtf8Bom(rawText));
+      if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+        corruptFile = true;
+      }
+    } catch {
+      corruptFile = true;
+    }
+
+    if (corruptFile) {
+      try {
+        await fs.copyFile(this.filePath, `${this.filePath}.corrupt.${Date.now()}.bak`);
+      } catch {
+        // ignore backup error
       }
       this.state = createInitialState();
-      await this.persist();
+      await this.persistState(this.state);
+      this.initialized = true;
+      return this.state;
+    }
+
+    const parsed = parsedRaw as Partial<PersistedState>;
+    const rawVersion =
+      typeof parsed.schemaVersion === 'number' && Number.isFinite(parsed.schemaVersion)
+        ? parsed.schemaVersion
+        : 1;
+    const isV1Upgrade = rawVersion < 2;
+    const needsPersist = rawVersion < SCHEMA_VERSION;
+
+    const byId = new Map<string, ServerHistoryRecord>();
+    if (Array.isArray(parsed.history)) {
+      for (const rec of parsed.history) {
+        const clean = sanitizeHistoryRecord(rec);
+        if (!clean) continue;
+        const prev = byId.get(clean.id);
+        byId.set(clean.id, prev ? mergeHistoryRecords(prev, clean) : clean);
+      }
+    }
+    const hydratedHistory = Array.from(byId.values());
+
+    const manualCarrierOverride = normalizeCarrierId(parsed.manualCarrierOverride);
+
+    let lastDetectedCarrier: CarrierDetectionResult | null = null;
+    if (parsed.lastDetectedCarrier && typeof parsed.lastDetectedCarrier === 'object' && !Array.isArray(parsed.lastDetectedCarrier)) {
+      const rawLast = parsed.lastDetectedCarrier as unknown as Record<string, unknown>;
+      const normCarrier = normalizeCarrierId(rawLast.carrierId) ?? 'other';
+      const normAuto = normalizeCarrierId(rawLast.autoDetectedCarrierId) ?? 'other';
+      const str = (v: unknown) => (typeof v === 'string' ? v : '');
+      lastDetectedCarrier = {
+        carrierId: normCarrier,
+        autoDetectedCarrierId: normAuto,
+        carrierNameFa:
+          normCarrier === 'samantel_rightel'
+            ? 'سامانتل / رایتل'
+            : str(rawLast.carrierNameFa) || 'نامشخص',
+        isp: str(rawLast.isp),
+        org: str(rawLast.org),
+        asn: str(rawLast.asn),
+        publicIp: str(rawLast.publicIp),
+        countryCode: str(rawLast.countryCode),
+        providerUsed: str(rawLast.providerUsed),
+        detectedAt:
+          typeof rawLast.detectedAt === 'string' && !Number.isNaN(Date.parse(rawLast.detectedAt))
+            ? rawLast.detectedAt
+            : new Date().toISOString(),
+        fingerprint: str(rawLast.fingerprint),
+        isManualOverride: Boolean(rawLast.isManualOverride),
+        vpnGuardActive: Boolean(rawLast.vpnGuardActive),
+        vpnGuardMessage: typeof rawLast.vpnGuardMessage === 'string' ? rawLast.vpnGuardMessage : undefined,
+        connectionLabel: typeof rawLast.connectionLabel === 'string' ? rawLast.connectionLabel : undefined,
+        bgpVerified: typeof rawLast.bgpVerified === 'boolean' ? rawLast.bgpVerified : undefined,
+        hardwareSimCarrier: typeof rawLast.hardwareSimCarrier === 'string' ? rawLast.hardwareSimCarrier : undefined,
+        error: undefined,
+        fromCache: false,
+      };
+    }
+
+    this.state = {
+      schemaVersion: Math.max(SCHEMA_VERSION, rawVersion),
+      settings: mergeSettings(parsed.settings, isV1Upgrade, rawVersion < 4),
+      history: hydratedHistory,
+      proLockedCities: Array.isArray(parsed.proLockedCities)
+        ? Array.from(new Set(parsed.proLockedCities.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)))
+        : [],
+      lastDetectedCarrier,
+      manualCarrierOverride,
+      encryptedGithubToken:
+        typeof parsed.encryptedGithubToken === 'string' ? parsed.encryptedGithubToken : undefined,
+    };
+
+    if (needsPersist) {
+      // Outside corruption-reset catch so a failed migration write never wipes valid data!
+      await this.persistState(this.state).catch(() => undefined);
     }
 
     this.initialized = true;
@@ -436,31 +530,54 @@ export class AtomicJsonStorage {
   }
 
   public async setEncryptedGithubToken(encoded: string | undefined): Promise<void> {
-    this.state.encryptedGithubToken = encoded || undefined;
-    await this.persist();
+    const nextState: PersistedState = {
+      ...this.state,
+      encryptedGithubToken: encoded || undefined,
+    };
+    await this.commitNextState(nextState);
   }
 
   public async updateSettings(partial: Partial<AppSettings>): Promise<AppSettings> {
-    this.state.settings = mergeSettings({
+    const mergedCarrierProfiles: AppSettings['carrierProfiles'] = {
+      ...this.state.settings.carrierProfiles,
+    };
+    if (partial.carrierProfiles && typeof partial.carrierProfiles === 'object') {
+      for (const [k, v] of Object.entries(partial.carrierProfiles)) {
+        const cid = normalizeCarrierId(k);
+        if (cid && v && typeof v === 'object') {
+          mergedCarrierProfiles[cid] = v;
+        }
+      }
+    }
+
+    const nextSettings = mergeSettings({
       ...this.state.settings,
       ...partial,
-      carrierProfiles: partial.carrierProfiles ?? this.state.settings.carrierProfiles,
+      carrierProfiles: mergedCarrierProfiles,
       checkedGuiTips: partial.checkedGuiTips
         ? { ...this.state.settings.checkedGuiTips, ...partial.checkedGuiTips }
         : this.state.settings.checkedGuiTips,
     });
-    await this.persist();
+    const nextState: PersistedState = {
+      ...this.state,
+      settings: nextSettings,
+    };
+    await this.commitNextState(nextState);
     return this.state.settings;
   }
 
   public async setLastDetectedCarrier(carrier: CarrierDetectionResult): Promise<void> {
-    this.state.lastDetectedCarrier = carrier;
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      lastDetectedCarrier: carrier,
+    });
   }
 
   public async setManualCarrierOverride(carrierId: CarrierId | null): Promise<void> {
-    this.state.manualCarrierOverride = carrierId;
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      manualCarrierOverride: carrierId,
+    });
   }
 
   public async markCityProLocked(city: string): Promise<string[]> {
@@ -468,15 +585,19 @@ export class AtomicJsonStorage {
     if (!clean) return this.state.proLockedCities;
     const exists = this.state.proLockedCities.some((c) => c.toLowerCase() === clean.toLowerCase());
     if (!exists) {
-      this.state.proLockedCities = [...this.state.proLockedCities, clean];
-      await this.persist();
+      await this.commitNextState({
+        ...this.state,
+        proLockedCities: [...this.state.proLockedCities, clean],
+      });
     }
     return this.state.proLockedCities;
   }
 
   public async clearProLockedCities(): Promise<string[]> {
-    this.state.proLockedCities = [];
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      proLockedCities: [],
+    });
     return this.state.proLockedCities;
   }
 
@@ -492,11 +613,16 @@ export class AtomicJsonStorage {
     avgLatencyMs?: number | null;
     connectTimeMs?: number | null;
   }): Promise<ServerHistoryRecord[]> {
-    const id = buildRecordId(input.carrierId, input.city, input.protocol, input.port);
+    const cleanCity = input.city.trim();
+    if (!cleanCity) return this.state.history;
+    const cleanIp = (input.assignedIp ?? '').trim();
+    const cleanNickname = input.nickname?.trim() || undefined;
+    const id = buildRecordId(input.carrierId, cleanCity, input.protocol, input.port);
     const now = new Date().toISOString();
-    const country = input.country ?? classifyLocationCountry('', input.city);
+    const country = input.country ?? classifyLocationCountry('', cleanCity);
     const existingIndex = this.state.history.findIndex((r) => r.id === id);
 
+    let nextHistory: ServerHistoryRecord[];
     if (existingIndex >= 0) {
       const prev = this.state.history[existingIndex];
       const nextAvgLatency =
@@ -515,15 +641,13 @@ export class AtomicJsonStorage {
 
       const updated: ServerHistoryRecord = {
         ...prev,
-        city: input.city,
-        nickname: input.success ? input.nickname || prev.nickname : prev.nickname || input.nickname,
+        city: cleanCity,
+        nickname: input.success ? cleanNickname || prev.nickname : prev.nickname || cleanNickname,
         country: prev.country ?? country,
-        assignedIp: input.success
-          ? input.assignedIp || prev.assignedIp
-          : prev.assignedIp || input.assignedIp || '',
+        assignedIp: input.success ? cleanIp || prev.assignedIp : prev.assignedIp || cleanIp,
         seenIps: input.success
-          ? appendUniqueIp(prev.seenIps, input.assignedIp || prev.assignedIp)
-          : (prev.seenIps ?? appendUniqueIp([], prev.assignedIp)),
+          ? appendUniqueIp(prev.seenIps, cleanIp || prev.assignedIp)
+          : appendUniqueIp(prev.seenIps, prev.assignedIp),
         avgLatencyMs: nextAvgLatency,
         connectTimeMs: nextConnectTime,
         successCount: prev.successCount + (input.success ? 1 : 0),
@@ -531,7 +655,7 @@ export class AtomicJsonStorage {
         lastSuccessAt: input.success ? now : prev.lastSuccessAt,
         lastTestedAt: now,
       };
-      this.state.history = [
+      nextHistory = [
         ...this.state.history.slice(0, existingIndex),
         updated,
         ...this.state.history.slice(existingIndex + 1),
@@ -540,19 +664,19 @@ export class AtomicJsonStorage {
       const created: ServerHistoryRecord = {
         id,
         carrierId: input.carrierId,
-        city: input.city,
-        nickname: input.nickname,
+        city: cleanCity,
+        nickname: cleanNickname,
         country,
         protocol: input.protocol,
         port: input.port,
-        assignedIp: input.assignedIp || '',
-        seenIps: appendUniqueIp([], input.assignedIp),
+        assignedIp: cleanIp,
+        seenIps: appendUniqueIp([], cleanIp),
         avgLatencyMs:
-          input.success && typeof input.avgLatencyMs === 'number'
+          input.success && typeof input.avgLatencyMs === 'number' && Number.isFinite(input.avgLatencyMs)
             ? Math.round(input.avgLatencyMs)
             : null,
         connectTimeMs:
-          input.success && typeof input.connectTimeMs === 'number'
+          input.success && typeof input.connectTimeMs === 'number' && Number.isFinite(input.connectTimeMs)
             ? Math.round(input.connectTimeMs)
             : null,
         successCount: input.success ? 1 : 0,
@@ -562,10 +686,13 @@ export class AtomicJsonStorage {
         lastSuccessAt: input.success ? now : null,
         lastTestedAt: now,
       };
-      this.state.history = [created, ...this.state.history];
+      nextHistory = [created, ...this.state.history];
     }
 
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      history: nextHistory,
+    });
     return this.state.history;
   }
 
@@ -576,23 +703,27 @@ export class AtomicJsonStorage {
     port: number,
     newIp: string
   ): Promise<ServerHistoryRecord[]> {
-    if (!newIp.trim() || !city.trim()) return this.state.history;
-    const id = buildRecordId(carrierId, city, protocol, port);
+    const cleanIp = newIp.trim();
+    const cleanCity = city.trim();
+    if (!cleanIp || !cleanCity) return this.state.history;
+    const id = buildRecordId(carrierId, cleanCity, protocol, port);
     const idx = this.state.history.findIndex((r) => r.id === id);
     if (idx >= 0) {
       const prev = this.state.history[idx];
       const updated: ServerHistoryRecord = {
         ...prev,
-        assignedIp: newIp.trim(),
-        seenIps: appendUniqueIp(prev.seenIps, newIp),
+        assignedIp: cleanIp,
+        seenIps: appendUniqueIp(prev.seenIps, cleanIp),
         lastTestedAt: new Date().toISOString(),
       };
-      this.state.history = [
-        ...this.state.history.slice(0, idx),
-        updated,
-        ...this.state.history.slice(idx + 1),
-      ];
-      await this.persist();
+      await this.commitNextState({
+        ...this.state,
+        history: [
+          ...this.state.history.slice(0, idx),
+          updated,
+          ...this.state.history.slice(idx + 1),
+        ],
+      });
     }
     return this.state.history;
   }
@@ -600,27 +731,36 @@ export class AtomicJsonStorage {
   public async recordFeedback(input: {
     carrierId: CarrierId;
     city: string;
+    nickname?: string;
+    country?: Exclude<CountryFilterId, 'all' | 'top5'>;
     protocol: WindscribeProtocol;
     port: number;
     assignedIp?: string;
     positive: boolean;
   }): Promise<ServerHistoryRecord[]> {
-    const id = buildRecordId(input.carrierId, input.city, input.protocol, input.port);
+    const cleanCity = input.city.trim();
+    if (!cleanCity) return this.state.history;
+    const cleanIp = (input.assignedIp ?? '').trim();
+    const cleanNickname = input.nickname?.trim() || undefined;
+    const id = buildRecordId(input.carrierId, cleanCity, input.protocol, input.port);
     const now = new Date().toISOString();
     const existingIndex = this.state.history.findIndex((r) => r.id === id);
 
+    let nextHistory: ServerHistoryRecord[];
     if (existingIndex >= 0) {
       const prev = this.state.history[existingIndex];
       const updated: ServerHistoryRecord = {
         ...prev,
-        assignedIp: input.assignedIp || prev.assignedIp,
-        seenIps: appendUniqueIp(prev.seenIps, input.assignedIp || prev.assignedIp),
+        nickname: cleanNickname || prev.nickname,
+        country: prev.country ?? input.country ?? classifyLocationCountry('', cleanCity),
+        assignedIp: cleanIp || prev.assignedIp,
+        seenIps: appendUniqueIp(prev.seenIps, cleanIp || prev.assignedIp),
         thumbsUpCount: prev.thumbsUpCount + (input.positive ? 1 : 0),
         thumbsDownCount: prev.thumbsDownCount + (input.positive ? 0 : 1),
         lastSuccessAt: input.positive ? now : prev.lastSuccessAt,
         lastTestedAt: now,
       };
-      this.state.history = [
+      nextHistory = [
         ...this.state.history.slice(0, existingIndex),
         updated,
         ...this.state.history.slice(existingIndex + 1),
@@ -629,12 +769,13 @@ export class AtomicJsonStorage {
       const created: ServerHistoryRecord = {
         id,
         carrierId: input.carrierId,
-        city: input.city,
-        country: classifyLocationCountry('', input.city),
+        city: cleanCity,
+        nickname: cleanNickname,
+        country: input.country ?? classifyLocationCountry('', cleanCity),
         protocol: input.protocol,
         port: input.port,
-        assignedIp: input.assignedIp || '',
-        seenIps: appendUniqueIp([], input.assignedIp),
+        assignedIp: cleanIp,
+        seenIps: appendUniqueIp([], cleanIp),
         avgLatencyMs: null,
         connectTimeMs: null,
         successCount: input.positive ? 1 : 0,
@@ -644,10 +785,13 @@ export class AtomicJsonStorage {
         lastSuccessAt: input.positive ? now : null,
         lastTestedAt: now,
       };
-      this.state.history = [created, ...this.state.history];
+      nextHistory = [created, ...this.state.history];
     }
 
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      history: nextHistory,
+    });
     return this.state.history;
   }
 
@@ -658,35 +802,41 @@ export class AtomicJsonStorage {
     port: number,
     assignedIp: string
   ): Promise<ServerHistoryRecord[]> {
-    const id = buildRecordId(carrierId, city, protocol, port);
+    const id = buildRecordId(carrierId, city.trim(), protocol, port);
     const idx = this.state.history.findIndex((r) => r.id === id);
     if (idx >= 0) {
       const updated = {
         ...this.state.history[idx],
-        assignedIp: assignedIp || this.state.history[idx].assignedIp,
+        assignedIp: assignedIp.trim() || this.state.history[idx].assignedIp,
         seenIps: appendUniqueIp(this.state.history[idx].seenIps, assignedIp),
         isFavoriteIp: true,
       };
-      this.state.history = [
-        ...this.state.history.slice(0, idx),
-        updated,
-        ...this.state.history.slice(idx + 1),
-      ];
-      await this.persist();
+      await this.commitNextState({
+        ...this.state,
+        history: [
+          ...this.state.history.slice(0, idx),
+          updated,
+          ...this.state.history.slice(idx + 1),
+        ],
+      });
     }
     return this.state.history;
   }
 
   public async deleteHistoryRecord(id: string): Promise<ServerHistoryRecord[]> {
-    this.state.history = this.state.history.filter((r) => r.id !== id);
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      history: this.state.history.filter((r) => r.id !== id),
+    });
     return this.state.history;
   }
 
   public async resetHistory(): Promise<ServerHistoryRecord[]> {
-    this.state.history = [];
-    this.state.proLockedCities = [];
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      history: [],
+      proLockedCities: [],
+    });
     return this.state.history;
   }
 
@@ -698,17 +848,22 @@ export class AtomicJsonStorage {
       proLockedCities: this.state.proLockedCities,
     };
     const tmpPath = `${targetPath}.${process.pid}.${++this.tmpSeq}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
-    await atomicRenameWithRetry(tmpPath, targetPath);
+    try {
+      await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
+      await atomicRenameWithRetry(tmpPath, targetPath);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => undefined);
+      throw err;
+    }
   }
 
   public async importHistoryFromFile(sourcePath: string): Promise<ServerHistoryRecord[]> {
     const raw = await fs.readFile(sourcePath, 'utf-8');
-    const parsed = JSON.parse(raw) as {
+    const parsed = JSON.parse(stripUtf8Bom(raw)) as {
       history?: unknown[];
       proLockedCities?: unknown[];
     };
-    if (!parsed || !Array.isArray(parsed.history)) {
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.history)) {
       throw new Error('ساختار فایل JSON معتبر نیست (فیلد history یافت نشد).');
     }
 
@@ -724,24 +879,41 @@ export class AtomicJsonStorage {
       }
     }
 
-    this.state.history = Array.from(byId.values());
-    if (Array.isArray(parsed.proLockedCities)) {
-      const validLocked = parsed.proLockedCities.filter(
-        (x): x is string => typeof x === 'string' && x.trim().length > 0
-      );
-      this.state.proLockedCities = Array.from(new Set([...this.state.proLockedCities, ...validLocked]));
-    }
+    const nextLocked = Array.isArray(parsed.proLockedCities)
+      ? Array.from(
+          new Set([
+            ...this.state.proLockedCities,
+            ...parsed.proLockedCities
+              .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              .map((x) => x.trim()),
+          ])
+        )
+      : this.state.proLockedCities;
 
-    await this.persist();
+    await this.commitNextState({
+      ...this.state,
+      history: Array.from(byId.values()),
+      proLockedCities: nextLocked,
+    });
     return this.state.history;
   }
 
-  private async persist(): Promise<void> {
-    const snapshot = JSON.stringify(this.state, null, 2);
+  private async commitNextState(nextState: PersistedState): Promise<void> {
+    await this.persistState(nextState);
+    this.state = nextState;
+  }
+
+  private async persistState(targetState: PersistedState): Promise<void> {
+    const snapshot = JSON.stringify(targetState, null, 2);
     const writeOp = this.writeQueue.then(async () => {
       const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${++this.tmpSeq}.tmp`;
-      await fs.writeFile(tmpPath, snapshot, 'utf-8');
-      await atomicRenameWithRetry(tmpPath, this.filePath);
+      try {
+        await fs.writeFile(tmpPath, snapshot, 'utf-8');
+        await atomicRenameWithRetry(tmpPath, this.filePath);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => undefined);
+        throw err;
+      }
     });
     // Never allow a single transient filesystem error to poison future queued writes
     this.writeQueue = writeOp.catch(() => undefined);

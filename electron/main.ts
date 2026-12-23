@@ -39,10 +39,52 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let statusPollTimer: NodeJS.Timeout | null = null;
+let statusPollScheduleFn: ((delayOverrideMs?: number) => void) | null = null;
 let statusPollInFlight = false;
 let quickConnectInFlight = false;
 let autoUpdateTimer: NodeJS.Timeout | null = null;
 let lastTunnelProbe: TunnelProbeResult | null = null;
+const benchmarkProbeByCandidate = new Map<string, TunnelProbeResult>();
+
+const VALID_PROTOCOLS = new Set<WindscribeProtocol>([
+  'wireguard',
+  'ikev2',
+  'udp',
+  'tcp',
+  'stealth',
+  'wstunnel',
+]);
+const VALID_CARRIERS = new Set<CarrierId>([
+  'hamrah_aval',
+  'samantel_rightel',
+  'irancell',
+  'other',
+]);
+const VALID_COUNTRY_FILTERS = new Set<CountryFilterId>([
+  'all',
+  'top5',
+  'us',
+  'de',
+  'nl',
+  'jp',
+  'uk',
+  'other',
+]);
+
+function isValidPort(port: unknown): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isValidConnectTarget(val: unknown): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  return trimmed.length > 0 && trimmed.length <= 120 && !trimmed.startsWith('-');
+}
+
+function rescheduleStatusPolling(delayOverrideMs?: number): void {
+  if (isQuitting || !statusPollScheduleFn) return;
+  statusPollScheduleFn(delayOverrideMs);
+}
 
 let storage: AtomicJsonStorage;
 let diagnostics: DiagnosticsService;
@@ -110,8 +152,23 @@ function broadcastHistoryAndRecommendation(): void {
   });
 }
 
+function toggleMainWindowFromTray(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  } else if (mainWindow.isVisible()) {
+    mainWindow.hide();
+  } else {
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  updateTrayDisplay();
+}
+
 function updateTrayDisplay(): void {
-  if (!tray) return;
+  if (!tray || tray.isDestroyed()) return;
 
   const carrier = carrierDetector.getCurrent();
   const vpn = cliService.getLastStatus();
@@ -128,6 +185,8 @@ function updateTrayDisplay(): void {
     vpnLabel = `متصل${vpn?.city ? ` (${vpn.city})` : ''}`;
   } else if (vpn?.state === 'connecting' || quickConnectInFlight) {
     vpnLabel = 'در حال اتصال...';
+  } else if (vpn?.state === 'disconnecting') {
+    vpnLabel = 'در حال قطع اتصال...';
   } else if (vpn?.issue === 'corrupted_install') {
     vpnLabel = 'نصب Windscribe ناقص است';
   } else if (vpn?.issue === 'updating') {
@@ -141,6 +200,9 @@ function updateTrayDisplay(): void {
   tray.setToolTip(`WindGuide — ${carrierLabel} | ${vpnLabel}`);
 
   const rec = getActiveRecommendation();
+  const isWindowVisibleAndActive = Boolean(
+    mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()
+  );
   const contextMenu = Menu.buildFromTemplate([
     {
       label: `WindGuide • ${carrierLabel} (${vpnLabel})`,
@@ -166,16 +228,9 @@ function updateTrayDisplay(): void {
       },
     },
     {
-      label: mainWindow?.isVisible() ? 'مخفی کردن پنجره' : 'نمایش WindGuide',
+      label: isWindowVisibleAndActive ? 'مخفی کردن پنجره' : 'نمایش WindGuide',
       click: () => {
-        if (!mainWindow) return;
-        if (mainWindow.isVisible()) {
-          mainWindow.hide();
-        } else {
-          mainWindow.show();
-          mainWindow.focus();
-        }
-        updateTrayDisplay();
+        toggleMainWindowFromTray();
       },
     },
     {
@@ -185,7 +240,8 @@ function updateTrayDisplay(): void {
           ? `آپدیت جدید v${appUpdater.getStatus().updateInfo?.version} آماده است!`
           : 'بررسی آپدیت WindGuide',
       click: () => {
-        if (mainWindow) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
           mainWindow.show();
           mainWindow.focus();
         }
@@ -208,18 +264,22 @@ function updateTrayDisplay(): void {
 async function performDisconnect(): Promise<WindscribeStatus> {
   if (benchmarkEngine.isPaused()) {
     benchmarkEngine.respondToConfirmation('stop');
+  } else if (benchmarkEngine.isRunning()) {
+    benchmarkEngine.requestCancel();
   }
   const status = await cliService.disconnect(5000);
   lastTunnelProbe = null;
   sendToRenderer('event:tunnel-probe-updated', null);
   sendToRenderer('event:status-updated', status);
   updateTrayDisplay();
-  if (status.state === 'disconnected') {
-    void carrierDetector.detect({
-      force: true,
-      reason: 'interface_change',
-      knownVpnStatus: status,
-    });
+  if (status.state === 'disconnected' && status.issue === 'none') {
+    void carrierDetector
+      .detect({
+        force: true,
+        reason: 'interface_change',
+        knownVpnStatus: status,
+      })
+      .catch(() => undefined);
   }
   return status;
 }
@@ -265,12 +325,36 @@ async function performQuickConnect(
 
     // Ensure clean disconnected pre-state if already connected to another server
     const beforeStatus = await cliService.getStatus({ quietLog: true });
+    if (beforeStatus.issue !== 'none') {
+      sendToRenderer('event:status-updated', beforeStatus);
+      updateTrayDisplay();
+      return {
+        ok: false,
+        status: beforeStatus,
+        connectTimeMs: 0,
+        errorFa: beforeStatus.issueMessageFa,
+      };
+    }
+
     if (
       beforeStatus.state === 'connected' ||
       beforeStatus.state === 'connected_unverified' ||
-      beforeStatus.state === 'connecting'
+      beforeStatus.state === 'connecting' ||
+      beforeStatus.state === 'disconnecting'
     ) {
-      await cliService.disconnect(5000);
+      const disconnectedStatus = await cliService.disconnect(5000);
+      if (disconnectedStatus.issue !== 'none' || disconnectedStatus.state !== 'disconnected') {
+        sendToRenderer('event:status-updated', disconnectedStatus);
+        updateTrayDisplay();
+        return {
+          ok: false,
+          status: disconnectedStatus,
+          connectTimeMs: 0,
+          errorFa:
+            disconnectedStatus.issueMessageFa ||
+            'قطع اتصال قبلی برای اتصال جدید کامل نشد؛ لطفاً دوباره امتحان کنید.',
+        };
+      }
     }
 
     const outcome = await cliService.connect(target, protocol, port, {
@@ -323,13 +407,18 @@ async function performQuickConnect(
     const freshStatus = await cliService.getStatus({ quietLog: true });
     sendToRenderer('event:status-updated', freshStatus);
 
+    // Record the ACTUAL negotiated protocol/port reported by Windscribe (handles silent auto-failover)
+    const reportedProto = freshStatus.protocol?.trim().toLowerCase() as WindscribeProtocol;
+    const effectiveProtocol = VALID_PROTOCOLS.has(reportedProto) ? reportedProto : protocol;
+    const effectivePort = isValidPort(freshStatus.port) ? freshStatus.port : port;
+
     await storage.recordAttempt({
       carrierId,
       city: freshStatus.city || city,
       nickname: options?.nickname || freshStatus.nickname || undefined,
       country,
-      protocol,
-      port,
+      protocol: effectiveProtocol,
+      port: effectivePort,
       success: probe.ok,
       assignedIp: freshStatus.assignedIp,
       avgLatencyMs: probe.avgLatencyMs,
@@ -357,6 +446,7 @@ async function performQuickConnect(
 function createMainWindow(): void {
   const icon = loadAppIcon();
   const isDark = storage.getSettings().theme !== 'light';
+  const expectedIndexPath = path.resolve(__dirname, '../../dist/index.html');
 
   mainWindow = new BrowserWindow({
     width: 1200,
@@ -377,24 +467,43 @@ function createMainWindow(): void {
     },
   });
 
-  // Security hardening: deny popups and external navigations inside the app window
+  // Security hardening: deny popups and external/unexpected navigations inside the app window
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    const devUrl = process.env.VITE_DEV_SERVER_URL;
-    const isAllowedDev = Boolean(devUrl && targetUrl.startsWith(devUrl));
-    if (!isAllowedDev && !targetUrl.startsWith('file://')) {
-      event.preventDefault();
+    try {
+      const parsed = new URL(targetUrl);
+      const devUrl = process.env.VITE_DEV_SERVER_URL;
+      if (devUrl) {
+        const devOrigin = new URL(devUrl).origin;
+        if (parsed.origin === devOrigin) return;
+      } else if (parsed.protocol === 'file:') {
+        const decodedPath = path.resolve(decodeURIComponent(parsed.pathname));
+        const normalizedTarget =
+          process.platform === 'win32'
+            ? decodedPath.replace(/^\\([A-Za-z]:\\)/, '$1').toLowerCase()
+            : decodedPath;
+        const normalizedExpected =
+          process.platform === 'win32' ? expectedIndexPath.toLowerCase() : expectedIndexPath;
+        if (normalizedTarget === normalizedExpected) return;
+      }
+    } catch {
+      // fall through to preventDefault
     }
+    event.preventDefault();
   });
 
   mainWindow.once('ready-to-show', () => {
-    mainWindow?.show();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+    }
   });
 
   mainWindow.on('close', (event) => {
     if (!isQuitting && storage.getSettings().minimizeToTray) {
       event.preventDefault();
-      mainWindow?.hide();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+      }
       updateTrayDisplay();
     }
   });
@@ -407,7 +516,7 @@ function createMainWindow(): void {
   if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
-    void mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
+    void mainWindow.loadFile(expectedIndexPath);
   }
 }
 
@@ -416,14 +525,7 @@ function createSystemTray(): void {
   tray = new Tray(icon);
   tray.setToolTip('WindGuide');
   tray.on('click', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isVisible()) {
-      mainWindow.hide();
-    } else {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-    updateTrayDisplay();
+    toggleMainWindowFromTray();
   });
   updateTrayDisplay();
 }
@@ -431,14 +533,18 @@ function createSystemTray(): void {
 function startStatusPolling(): void {
   if (statusPollTimer || isQuitting) return;
 
-  const scheduleNext = () => {
+  const scheduleNext = (delayOverrideMs?: number) => {
+    if (statusPollTimer) {
+      clearTimeout(statusPollTimer);
+      statusPollTimer = null;
+    }
     if (isQuitting) return;
-    const delayMs = cliService.getSuggestedPollDelayMs();
+    const delayMs = delayOverrideMs ?? cliService.getSuggestedPollDelayMs();
     statusPollTimer = setTimeout(() => {
       statusPollTimer = null;
       if (isQuitting) return;
 
-      if (statusPollInFlight || benchmarkEngine.isActivelyScanning() || quickConnectInFlight) {
+      if (statusPollInFlight || benchmarkEngine.isRunning() || quickConnectInFlight) {
         scheduleNext();
         return;
       }
@@ -453,6 +559,13 @@ function startStatusPolling(): void {
             prev.state !== next.state ||
             prev.assignedIp !== next.assignedIp ||
             prev.city !== next.city ||
+            prev.nickname !== next.nickname ||
+            prev.protocol !== next.protocol ||
+            prev.port !== next.port ||
+            prev.firewallState !== next.firewallState ||
+            prev.dataUsage !== next.dataUsage ||
+            prev.unverifiedTunnel !== next.unverifiedTunnel ||
+            prev.networkDisruptionWarning !== next.networkDisruptionWarning ||
             prev.cliInstalled !== next.cliInstalled ||
             prev.loggedIn !== next.loggedIn ||
             prev.issue !== next.issue ||
@@ -468,12 +581,20 @@ function startStatusPolling(): void {
             // If VPN just transitioned from connected -> disconnected, clear VPN guard seamlessly
             const wasConnected =
               prev?.state === 'connected' || prev?.state === 'connected_unverified';
-            if (wasConnected && next.state === 'disconnected' && next.issue === 'none') {
-              void carrierDetector.detect({
-                force: true,
-                reason: 'interface_change',
-                knownVpnStatus: next,
-              });
+            if (
+              wasConnected &&
+              next.state === 'disconnected' &&
+              next.issue === 'none' &&
+              !benchmarkEngine.isRunning() &&
+              !quickConnectInFlight
+            ) {
+              void carrierDetector
+                .detect({
+                  force: true,
+                  reason: 'interface_change',
+                  knownVpnStatus: next,
+                })
+                .catch(() => undefined);
             }
           }
         } finally {
@@ -484,6 +605,7 @@ function startStatusPolling(): void {
     }, delayMs);
   };
 
+  statusPollScheduleFn = scheduleNext;
   scheduleNext();
 }
 
@@ -491,11 +613,10 @@ function registerIpcHandlers(): void {
   ipcMain.handle('app:bootstrap', async (): Promise<BootstrapPayload> => {
     const vpnStatus = await cliService.getStatus({ quietLog: false });
     const fallbackLocations = getFallbackWindscribeLocations();
-    const [carrier, locations] = await Promise.all([
-      carrierDetector.detect({ force: false, reason: 'launch', knownVpnStatus: vpnStatus }),
+    const locations =
       vpnStatus.cliInstalled && vpnStatus.loggedIn && vpnStatus.issue === 'none'
-        ? cliService.getLocations(false)
-        : Promise.resolve({
+        ? await cliService.getLocations(false)
+        : {
             locations: fallbackLocations,
             cities: Array.from(new Set(fallbackLocations.map((l) => l.city))),
             staticIps: [],
@@ -504,8 +625,13 @@ function registerIpcHandlers(): void {
             isFallbackCatalog: true,
             warningMessageFa: vpnStatus.issue !== 'none' ? vpnStatus.issueMessageFa : undefined,
             fetchedAt: new Date().toISOString(),
-          }),
-    ]);
+          };
+
+    // Start carrier detection asynchronously so bootstrap never blocks for 12-15s
+    const carrier = carrierDetector.getCurrent();
+    void carrierDetector
+      .detect({ force: false, reason: 'launch', knownVpnStatus: vpnStatus })
+      .catch(() => undefined);
 
     updateTrayDisplay();
 
@@ -533,8 +659,11 @@ function registerIpcHandlers(): void {
     return res;
   });
 
-  ipcMain.handle('carrier:set-manual', async (_e, carrierId: CarrierId | null) => {
-    const res = await carrierDetector.setManualOverride(carrierId);
+  ipcMain.handle('carrier:set-manual', async (_e, carrierId: unknown) => {
+    if (carrierId !== null && (typeof carrierId !== 'string' || !VALID_CARRIERS.has(carrierId as CarrierId))) {
+      throw new Error('Invalid carrierId');
+    }
+    const res = await carrierDetector.setManualOverride(carrierId as CarrierId | null);
     broadcastHistoryAndRecommendation();
     updateTrayDisplay();
     return res;
@@ -544,37 +673,48 @@ function registerIpcHandlers(): void {
     const status = await cliService.getStatus();
     sendToRenderer('event:status-updated', status);
     updateTrayDisplay();
+    rescheduleStatusPolling();
     return status;
   });
 
   ipcMain.handle('vpn:locations', async (_e, force: boolean) => {
-    return cliService.getLocations(Boolean(force));
+    const res = await cliService.getLocations(Boolean(force));
+    broadcastHistoryAndRecommendation();
+    return res;
   });
 
-  ipcMain.handle('vpn:ports', async (_e, protocol: WindscribeProtocol) => {
-    return cliService.getPorts(protocol);
-  });
-
-  ipcMain.handle(
-    'vpn:connect',
-    async (
-      _e,
-      payload: {
-        city: string;
-        protocol: WindscribeProtocol;
-        port: number;
-        connectTarget?: string;
-        nickname?: string;
-        isStatic?: boolean;
-      }
-    ) => {
-      return performQuickConnect(payload.city, payload.protocol, payload.port, {
-        connectTarget: payload.connectTarget,
-        nickname: payload.nickname,
-        isStatic: payload.isStatic,
-      });
+  ipcMain.handle('vpn:ports', async (_e, protocol: unknown) => {
+    if (typeof protocol !== 'string' || !VALID_PROTOCOLS.has(protocol as WindscribeProtocol)) {
+      throw new Error('Invalid protocol');
     }
-  );
+    return cliService.getPorts(protocol as WindscribeProtocol);
+  });
+
+  ipcMain.handle('vpn:connect', async (_e, payload: unknown) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Invalid connect payload');
+    }
+    const p = payload as Record<string, unknown>;
+    if (typeof p.city !== 'string' || !p.city.trim()) {
+      throw new Error('Invalid city');
+    }
+    if (typeof p.protocol !== 'string' || !VALID_PROTOCOLS.has(p.protocol as WindscribeProtocol)) {
+      throw new Error('Invalid protocol');
+    }
+    if (!isValidPort(p.port)) {
+      throw new Error('Invalid port');
+    }
+    const target = p.connectTarget !== undefined ? p.connectTarget : p.city;
+    if (!isValidConnectTarget(target)) {
+      throw new Error('Invalid connectTarget');
+    }
+    const nickname = typeof p.nickname === 'string' ? p.nickname.trim() || undefined : undefined;
+    return performQuickConnect(p.city.trim(), p.protocol as WindscribeProtocol, p.port, {
+      connectTarget: target.trim(),
+      nickname,
+      isStatic: Boolean(p.isStatic),
+    });
+  });
 
   ipcMain.handle('vpn:disconnect', async () => {
     return performDisconnect();
@@ -616,6 +756,7 @@ function registerIpcHandlers(): void {
       title: 'برنامه Windscribe Desktop با درخواست کاربر اجرا شد',
       command: guiExePath,
     });
+    rescheduleStatusPolling(2500);
     return {
       ok: true,
       messageFa: 'Windscribe در حال باز شدن است؛ چند ثانیه بعد وضعیت به‌طور خودکار بررسی می‌شود.',
@@ -625,11 +766,18 @@ function registerIpcHandlers(): void {
   ipcMain.handle('vpn:ip-rotate', async () => {
     const res = await cliService.rotateIp();
     const status = await cliService.getStatus({ quietLog: true });
-    if (res.status === 'ok' && status.assignedIp && status.city && status.protocol && status.port) {
+    if (
+      res.status === 'ok' &&
+      status.assignedIp &&
+      status.city &&
+      status.protocol &&
+      VALID_PROTOCOLS.has(status.protocol.toLowerCase() as WindscribeProtocol) &&
+      isValidPort(status.port)
+    ) {
       await storage.recordRotatedIp(
         carrierDetector.getCurrent().carrierId,
         status.city,
-        status.protocol as WindscribeProtocol,
+        status.protocol.toLowerCase() as WindscribeProtocol,
         status.port,
         status.assignedIp
       );
@@ -644,12 +792,17 @@ function registerIpcHandlers(): void {
     const res = await cliService.favoriteIp();
     if (res.status === 'ok') {
       const status = cliService.getLastStatus();
-      if (status?.city && status.protocol && status.port) {
+      if (
+        status?.city &&
+        status.protocol &&
+        VALID_PROTOCOLS.has(status.protocol.toLowerCase() as WindscribeProtocol) &&
+        isValidPort(status.port)
+      ) {
         const carrierId = carrierDetector.getCurrent().carrierId;
         await storage.markFavoriteIp(
           carrierId,
           status.city,
-          status.protocol as WindscribeProtocol,
+          status.protocol.toLowerCase() as WindscribeProtocol,
           status.port,
           status.assignedIp
         );
@@ -666,103 +819,141 @@ function registerIpcHandlers(): void {
     return probe;
   });
 
-  ipcMain.handle(
-    'benchmark:start',
-    async (
-      _e,
-      arg: BenchmarkMode | { mode: BenchmarkMode; countryScope?: CountryFilterId }
-    ) => {
-      const mode = typeof arg === 'string' ? arg : arg.mode;
-      const countryScope = typeof arg === 'string' ? 'all' : (arg.countryScope ?? 'all');
-      const carrierId = carrierDetector.getCurrent().carrierId;
-
-      if (quickConnectInFlight) {
-        return (
-          benchmarkEngine.getCurrentProgress() ?? {
-            runId: `scan-busy-${Date.now()}`,
-            active: false,
-            cancelling: false,
-            mode,
-            countryScope,
-            carrierId,
-            currentIndex: 0,
-            total: 0,
-            phaseTextFa: 'عملیات اتصال قبلی هنوز در حال انجام است؛ چند لحظه بعد دوباره امتحان کنید.',
-            candidates: [],
-            winner: null,
-            startedAt: new Date().toISOString(),
-            finishedAt: new Date().toISOString(),
-          }
-        );
-      }
-
-      const progress = await benchmarkEngine.runBenchmark(carrierId, mode, countryScope);
-      const status = await cliService.getStatus({ quietLog: true });
-      const isConnectedAfter =
-        status.state === 'connected' || status.state === 'connected_unverified';
-      if (isConnectedAfter && progress.winner && progress.winner.avgLatencyMs !== null) {
-        lastTunnelProbe = {
-          ok: true,
-          avgLatencyMs: progress.winner.avgLatencyMs,
-          minLatencyMs: progress.winner.avgLatencyMs,
-          maxLatencyMs: progress.winner.avgLatencyMs,
-          jitterMs: progress.winner.jitterMs ?? null,
-          throughputMbps: progress.winner.throughputMbps ?? null,
-          probesPassed: progress.winner.probesPassed,
-          probesTotal: progress.winner.probesTotal,
-          endpointUsed: 'https://cp.cloudflare.com/generate_204',
-          checkedAt: progress.finishedAt || new Date().toISOString(),
-        };
-      } else {
-        lastTunnelProbe = null;
-      }
-      sendToRenderer('event:tunnel-probe-updated', lastTunnelProbe);
-      sendToRenderer('event:status-updated', status);
-      broadcastHistoryAndRecommendation();
-      updateTrayDisplay();
-      return progress;
+  ipcMain.handle('benchmark:start', async (_e, arg: unknown) => {
+    let rawMode: unknown = 'quick';
+    let rawScope: unknown = 'all';
+    if (typeof arg === 'string') {
+      rawMode = arg;
+    } else if (arg && typeof arg === 'object' && !Array.isArray(arg)) {
+      const obj = arg as Record<string, unknown>;
+      rawMode = obj.mode;
+      rawScope = obj.countryScope ?? 'all';
+    } else {
+      throw new Error('Invalid benchmark:start payload');
     }
-  );
+
+    if (rawMode !== 'quick' && rawMode !== 'deep') {
+      throw new Error('Invalid benchmark mode');
+    }
+    if (typeof rawScope !== 'string' || !VALID_COUNTRY_FILTERS.has(rawScope as CountryFilterId)) {
+      throw new Error('Invalid countryScope');
+    }
+
+    const mode = rawMode as BenchmarkMode;
+    const countryScope = rawScope as CountryFilterId;
+    const carrierId = carrierDetector.getCurrent().carrierId;
+
+    if (quickConnectInFlight || benchmarkEngine.isRunning()) {
+      return (
+        benchmarkEngine.getCurrentProgress() ?? {
+          runId: `scan-busy-${Date.now()}`,
+          active: false,
+          cancelling: false,
+          mode,
+          countryScope,
+          carrierId,
+          currentIndex: 0,
+          total: 0,
+          phaseTextFa: benchmarkEngine.isRunning()
+            ? 'اسکن هوشمند هم‌اکنون در حال اجرا است.'
+            : 'عملیات اتصال قبلی هنوز در حال انجام است؛ چند لحظه بعد دوباره امتحان کنید.',
+          candidates: [],
+          winner: null,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+        }
+      );
+    }
+
+    benchmarkProbeByCandidate.clear();
+    const progress = await benchmarkEngine.runBenchmark(carrierId, mode, countryScope);
+    const status = await cliService.getStatus({ quietLog: true });
+    const isConnectedAfter =
+      status.state === 'connected' || status.state === 'connected_unverified';
+    if (isConnectedAfter && progress.winner) {
+      lastTunnelProbe = benchmarkProbeByCandidate.get(progress.winner.id) ?? null;
+    } else {
+      lastTunnelProbe = null;
+    }
+    sendToRenderer('event:tunnel-probe-updated', lastTunnelProbe);
+    sendToRenderer('event:status-updated', status);
+    broadcastHistoryAndRecommendation();
+    updateTrayDisplay();
+    return progress;
+  });
 
   ipcMain.handle('benchmark:cancel', async () => {
     benchmarkEngine.requestCancel();
   });
 
-  ipcMain.handle(
-    'history:feedback',
-    async (
-      _e,
-      payload: {
-        carrierId: CarrierId;
-        city: string;
-        protocol: WindscribeProtocol;
-        port: number;
-        assignedIp?: string;
-        positive: boolean;
-      }
-    ) => {
-      const history = await storage.recordFeedback(payload);
-      const recommendation = getActiveRecommendation();
-      broadcastHistoryAndRecommendation();
-      diagnostics.log({
-        source: 'system',
-        level: 'info',
-        title: payload.positive
-          ? `بازخورد مثبت (پایدار) برای ${payload.city} (${payload.protocol}:${payload.port}) ثبت شد`
-          : `بازخورد منفی (کند/ناپایدار) برای ${payload.city} (${payload.protocol}:${payload.port}) ثبت شد`,
-      });
-      return { history, recommendation };
+  ipcMain.handle('benchmark:respond', async (_e, action: unknown) => {
+    if (action !== 'continue' && action !== 'stop') {
+      return false;
     }
-  );
-
-  ipcMain.handle('recommendation:get', async (_e, carrierId?: CarrierId) => {
-    return getActiveRecommendation(carrierId);
+    return benchmarkEngine.respondToConfirmation(action);
   });
 
-  ipcMain.handle('settings:update', async (_e, partial: Partial<AppSettings>) => {
-    const updated = await storage.updateSettings(partial);
-    if (typeof partial.cliPath === 'string') {
+  ipcMain.handle('history:feedback', async (_e, payload: unknown) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Invalid feedback payload');
+    }
+    const p = payload as Record<string, unknown>;
+    if (typeof p.carrierId !== 'string' || !VALID_CARRIERS.has(p.carrierId as CarrierId)) {
+      throw new Error('Invalid carrierId');
+    }
+    if (typeof p.city !== 'string' || !p.city.trim()) {
+      throw new Error('Invalid city');
+    }
+    if (typeof p.protocol !== 'string' || !VALID_PROTOCOLS.has(p.protocol as WindscribeProtocol)) {
+      throw new Error('Invalid protocol');
+    }
+    if (!isValidPort(p.port)) {
+      throw new Error('Invalid port');
+    }
+    const cleanPayload = {
+      carrierId: p.carrierId as CarrierId,
+      city: p.city.trim(),
+      nickname: typeof p.nickname === 'string' ? p.nickname.trim() || undefined : undefined,
+      protocol: p.protocol as WindscribeProtocol,
+      port: p.port,
+      assignedIp: typeof p.assignedIp === 'string' ? p.assignedIp.trim() : undefined,
+      positive: Boolean(p.positive),
+    };
+    const history = await storage.recordFeedback(cleanPayload);
+    const recommendation = getActiveRecommendation();
+    broadcastHistoryAndRecommendation();
+    diagnostics.log({
+      source: 'system',
+      level: 'info',
+      title: cleanPayload.positive
+        ? `بازخورد مثبت (پایدار) برای ${cleanPayload.city} (${cleanPayload.protocol}:${cleanPayload.port}) ثبت شد`
+        : `بازخورد منفی (کند/ناپایدار) برای ${cleanPayload.city} (${cleanPayload.protocol}:${cleanPayload.port}) ثبت شد`,
+    });
+    return { history, recommendation };
+  });
+
+  ipcMain.handle('recommendation:get', async (_e, carrierId?: unknown) => {
+    if (
+      carrierId !== undefined &&
+      (typeof carrierId !== 'string' || !VALID_CARRIERS.has(carrierId as CarrierId))
+    ) {
+      throw new Error('Invalid carrierId');
+    }
+    return getActiveRecommendation(carrierId as CarrierId | undefined);
+  });
+
+  ipcMain.handle('settings:update', async (_e, partial: unknown) => {
+    if (!partial || typeof partial !== 'object' || Array.isArray(partial)) {
+      throw new Error('Invalid settings payload');
+    }
+    const prevRepo = storage.getSettings().updateRepo;
+    const p = partial as Partial<AppSettings>;
+    const updated = await storage.updateSettings(p);
+    if (typeof p.cliPath === 'string') {
       cliService.setCustomCliPath(updated.cliPath);
+    }
+    if (updated.updateRepo !== prevRepo) {
+      appUpdater.clearStaleForRepoChange();
     }
     broadcastHistoryAndRecommendation();
     updateTrayDisplay();
@@ -770,7 +961,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('settings:pick-cli-path', async () => {
-    if (!mainWindow) return null;
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'انتخاب فایل windscribe-cli.exe',
       properties: ['openFile'],
@@ -783,11 +974,15 @@ function registerIpcHandlers(): void {
     return result.filePaths[0];
   });
 
-  ipcMain.handle('settings:test-cli', async (_e, customPath?: string) => {
-    const result = await cliService.testCliConnection(customPath);
-    if (result.status) {
+  ipcMain.handle('settings:test-cli', async (_e, customPath?: unknown) => {
+    const cleanPath = typeof customPath === 'string' ? customPath : undefined;
+    const result = await cliService.testCliConnection(cleanPath);
+    const savedPath = storage.getSettings().cliPath.trim();
+    const shouldBroadcast = !cleanPath?.trim() || cleanPath.trim() === savedPath;
+    if (shouldBroadcast && result.status) {
       sendToRenderer('event:status-updated', result.status);
       updateTrayDisplay();
+      rescheduleStatusPolling();
     }
     return result;
   });
@@ -798,14 +993,17 @@ function registerIpcHandlers(): void {
     return cities;
   });
 
-  ipcMain.handle('history:delete', async (_e, id: string) => {
+  ipcMain.handle('history:delete', async (_e, id: unknown) => {
+    if (typeof id !== 'string' || !id.trim()) {
+      return storage.getHistory();
+    }
     const history = await storage.deleteHistoryRecord(id);
     broadcastHistoryAndRecommendation();
     return history;
   });
 
   ipcMain.handle('history:export', async () => {
-    if (!mainWindow) return { ok: false, messageFa: 'پنجره فعال نیست.' };
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, messageFa: 'پنجره فعال نیست.' };
     const result = await dialog.showSaveDialog(mainWindow, {
       title: 'ذخیره پشتیبان تاریخچه WindGuide',
       defaultPath: `windguide-history-${new Date().toISOString().slice(0, 10)}.json`,
@@ -830,7 +1028,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('history:import', async () => {
-    if (!mainWindow) return { ok: false, messageFa: 'پنجره فعال نیست.' };
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, messageFa: 'پنجره فعال نیست.' };
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'بازیابی تاریخچه WindGuide از فایل JSON',
       properties: ['openFile'],
@@ -900,21 +1098,32 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('updater:set-token', async (_e, token: string | null) => {
+  ipcMain.handle('updater:set-token', async (_e, token: unknown) => {
+    if (token !== null && typeof token !== 'string') {
+      throw new Error('Invalid token');
+    }
     return appUpdater.setToken(token);
   });
 
-  ipcMain.handle('app:open-external', async (_e, url: string) => {
-    if (
-      typeof url === 'string' &&
-      (/^https:\/\/github\.com\//i.test(url) || /^https:\/\/windscribe\.com\//i.test(url))
-    ) {
-      await shell.openExternal(url);
+  ipcMain.handle('app:open-external', async (_e, url: unknown) => {
+    if (typeof url !== 'string') return;
+    try {
+      const parsed = new URL(url);
+      if (
+        parsed.protocol === 'https:' &&
+        !parsed.username &&
+        !parsed.password &&
+        (parsed.hostname === 'github.com' || parsed.hostname === 'windscribe.com')
+      ) {
+        await shell.openExternal(parsed.toString());
+      }
+    } catch {
+      // ignore invalid URL
     }
   });
 
-  ipcMain.handle('window:action', async (_e, action: 'minimize' | 'maximize' | 'close' | 'tray') => {
-    if (!mainWindow) return;
+  ipcMain.handle('window:action', async (_e, action: unknown) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     switch (action) {
       case 'minimize':
         mainWindow.minimize();
@@ -950,9 +1159,23 @@ function createOsTokenCipher(): TokenCipher {
       }
     },
     encrypt: (plain: string) => {
-      if (safeStorage.isEncryptionAvailable()) {
-        return `dpapi:${safeStorage.encryptString(plain).toString('base64')}`;
+      try {
+        if (safeStorage.isEncryptionAvailable()) {
+          return `dpapi:${safeStorage.encryptString(plain).toString('base64')}`;
+        }
+      } catch (err) {
+        diagnostics?.log({
+          source: 'system',
+          level: 'warn',
+          title: 'رمزنگاری DPAPI در دسترس نبود؛ استفاده از ذخیره پایه',
+          detail: (err as Error)?.message,
+        });
       }
+      diagnostics?.log({
+        source: 'system',
+        level: 'warn',
+        title: 'هشدار امنیتی: توکن گیت‌هاب بدون رمزنگاری سیستم‌عامل (b64) ذخیره شد',
+      });
       return `b64:${Buffer.from(plain, 'utf-8').toString('base64')}`;
     },
     decrypt: (encoded: string) => {
@@ -963,7 +1186,7 @@ function createOsTokenCipher(): TokenCipher {
       if (encoded.startsWith('b64:')) {
         return Buffer.from(encoded.slice(4), 'base64').toString('utf-8');
       }
-      return '';
+      throw new Error('فرمت توکن ذخیره‌شده نامعتبر است.');
     },
   };
 }
@@ -973,9 +1196,9 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (!mainWindow.isVisible()) mainWindow.show();
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
       mainWindow.focus();
     }
   });
@@ -988,7 +1211,7 @@ if (!gotSingleInstanceLock) {
     cliService = new WindscribeCliService(diagnostics, storage.getSettings().cliPath);
     carrierDetector = new CarrierDetectorService(diagnostics, storage, cliService);
     benchmarkEngine = new BenchmarkEngine(diagnostics, storage, cliService);
-    carrierDetector.setPauseGuard(() => benchmarkEngine.isActivelyScanning() || quickConnectInFlight);
+    carrierDetector.setPauseGuard(() => benchmarkEngine.isRunning() || quickConnectInFlight);
     appUpdater = new AppUpdaterService({
       diagnostics,
       storage,
@@ -1014,13 +1237,27 @@ if (!gotSingleInstanceLock) {
       updateTrayDisplay();
     });
 
-    benchmarkEngine.subscribeConfirmedConnect(({ probe }) => {
+    benchmarkEngine.subscribeConfirmedConnect(({ candidate, probe }) => {
+      benchmarkProbeByCandidate.set(candidate.id, probe);
       lastTunnelProbe = probe;
       sendToRenderer('event:tunnel-probe-updated', probe);
-      void cliService.getStatus({ quietLog: true }).then((st) => {
-        sendToRenderer('event:status-updated', st);
-        updateTrayDisplay();
-      });
+      const runIdAtEmit = benchmarkEngine.getCurrentProgress()?.runId;
+      void cliService
+        .getStatus({ quietLog: true })
+        .then((st) => {
+          if (
+            runIdAtEmit &&
+            benchmarkEngine.isRunning() &&
+            benchmarkEngine.getCurrentProgress()?.runId !== runIdAtEmit
+          ) {
+            return;
+          }
+          if (st.state === 'connected' || st.state === 'connected_unverified') {
+            sendToRenderer('event:status-updated', st);
+            updateTrayDisplay();
+          }
+        })
+        .catch(() => undefined);
     });
 
     benchmarkEngine.subscribeHistoryChanged(() => {
@@ -1065,6 +1302,10 @@ if (!gotSingleInstanceLock) {
     if (autoUpdateTimer) {
       clearTimeout(autoUpdateTimer);
       autoUpdateTimer = null;
+    }
+    if (tray && !tray.isDestroyed()) {
+      tray.destroy();
+      tray = null;
     }
   });
 

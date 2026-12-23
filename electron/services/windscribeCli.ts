@@ -40,13 +40,19 @@ export const WINDSCRIBE_CORRUPTED_INSTALL_FA =
   'فایل اجرایی اصلی Windscribe.exe در پوشه نصب پیدا نشد (احتمال نصب ناقص، آپدیت نیمه‌تمام یا حذف توسط آنتی‌ویروس). برای جلوگیری از پرش، WindGuide متوقف شد؛ لطفاً Windscribe Desktop را دوباره نصب کنید.';
 
 const WINDSCRIBE_UPDATER_PROC_REGEX =
-  /^windscribe(?:[-_ ](?!cli\.exe$).+|(?:setup|install|update|uninst).*)\.exe$/i;
+  /^windscribe(?:[-_ ]?(?:(?:setup|install\w*|updat\w*|uninst\w*)(?:[-_ ].*)?|v?\d+\.\d+.*))\.exe$/i;
 
 export interface WindscribeProcessState {
   appRunning: boolean | 'unknown';
   updating: boolean;
   updaterProcessName?: string;
   checkedAt: number;
+}
+
+export function isValidIpv4(ip: string): boolean {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
 }
 
 export function parseTasklistProcessNames(csvOutput: string): string[] {
@@ -69,12 +75,20 @@ export function parseTasklistProcessNames(csvOutput: string): string[] {
 }
 
 export function detectWindscribeProcessStateFromNames(names: string[]): WindscribeProcessState {
+  const cleaned = names.map((n) => n.trim()).filter(Boolean);
+  if (cleaned.length === 0) {
+    return {
+      appRunning: 'unknown',
+      updating: false,
+      checkedAt: Date.now(),
+    };
+  }
+
   let appRunning = false;
   let updating = false;
   let updaterProcessName: string | undefined;
 
-  for (const rawName of names) {
-    const name = rawName.trim();
+  for (const name of cleaned) {
     const lower = name.toLowerCase();
     if (lower === 'windscribe.exe') {
       appRunning = true;
@@ -127,8 +141,8 @@ function sleep(ms: number): Promise<void> {
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
-    await fs.access(filePath);
-    return true;
+    const st = await fs.stat(filePath);
+    return st.isFile();
   } catch {
     return false;
   }
@@ -337,7 +351,11 @@ export class WindscribeCliService {
       );
     });
 
-    this.cachedProcessState = state;
+    if (state.appRunning !== 'unknown') {
+      this.cachedProcessState = state;
+    } else {
+      this.cachedProcessState = null;
+    }
     return state;
   }
 
@@ -468,9 +486,7 @@ export class WindscribeCliService {
         };
       }
 
-      // Guard 2: Never call windscribe-cli.exe when Windscribe is closed or updating!
-      // By official Windscribe design, windscribe-cli auto-starts Windscribe.exe on Windows
-      // and collides with Windscribe's updater/uninstaller if called continuously.
+      // Guard 2: Never call windscribe-cli.exe when Windscribe is confirmed closed or updating!
       const procState = await this.probeWindowsProcessState(false);
       if (procState.updating) {
         const key = `updating:${procState.updaterProcessName ?? ''}`;
@@ -494,7 +510,7 @@ export class WindscribeCliService {
         };
       }
 
-      if (procState.appRunning === false || (procState.appRunning === 'unknown' && options?.quietLog)) {
+      if (procState.appRunning === false) {
         if (this.lastBlockedNoticeKey !== 'not_running') {
           this.lastBlockedNoticeKey = 'not_running';
           this.diagnostics.log({
@@ -728,9 +744,14 @@ export class WindscribeCliService {
         combined
       );
 
-    // 1. Parse Connect state / Connection line (supports both classic "Connect state: *Connected: ..." and v2.20+ "Connection: Connected to Toronto")
+    // 1. Parse Connect state / Connection line (prioritize explicit connect state/connection over generic "Status: Logged in")
     const stateLine =
-      lines.find((l) => /^(connect\s*state|connection|status|state)\s*:/i.test(l)) ??
+      lines.find((l) => /^(?:connect\s*state|connection)\s*:/i.test(l)) ??
+      lines.find(
+        (l) =>
+          /^(?:status|state)\s*:/i.test(l) &&
+          /(connected|disconnected|connecting|disconnecting)/i.test(l)
+      ) ??
       lines.find((l) => /(\*?\s*connected|disconnected|connecting|disconnecting)/i.test(l)) ??
       '';
 
@@ -747,7 +768,7 @@ export class WindscribeCliService {
     } else if (
       /^\*\s*connected\b/i.test(stateValue) ||
       /\*connected\b/i.test(stateValue) ||
-      /\(checking\s+the\s+connection\)/i.test(stateValue)
+      /\(checking\s+the\s+connection\.*\)/i.test(stateValue)
     ) {
       state = 'connected_unverified';
       unverifiedTunnel = true;
@@ -759,11 +780,12 @@ export class WindscribeCliService {
     const isActiveOrConnecting = isVpnConnectedState || state === 'connecting';
 
     if (isActiveOrConnecting) {
-      const inlineLocMatch = stateValue.match(/(?:^|\s|\*)connected\b\s*(?::|\bto\b)?\s*(.+)$/i);
+      const inlineLocMatch = stateValue.match(/(?:^|\s|\*)connected\b\s*(?::|-|\bto\b)?\s*(.+)$/i);
       if (inlineLocMatch && inlineLocMatch[1]) {
         const candidateLoc = inlineLocMatch[1]
-          .replace(/\(checking\s+the\s+connection\)/gi, '')
+          .replace(/\(checking\s+the\s+connection\.*\)/gi, '')
           .replace(/\(network\s+interference\s+detected\)/gi, '')
+          .replace(/^[-:\s]+/, '')
           .trim();
         if (candidateLoc && !/^(on|off|yes|no)$/i.test(candidateLoc)) {
           locationRaw = candidateLoc;
@@ -782,7 +804,7 @@ export class WindscribeCliService {
       if (protoLine && protoLine[1]) {
         const val = protoLine[1].trim();
         const combinedProtoPort = val.match(
-          /\b(wireguard|ikev2|wstunnel|stealth|udp|tcp)\b(?:\s*[:/(\s]\s*(\d{1,5})\)?)?/i
+          /\b(wireguard|ikev2|wstunnel|stealth|udp|tcp)\b(?:\s*(?::|\/|\(|\bport\b\s*)\s*(\d{1,5})\b\)?)?/i
         );
         if (combinedProtoPort) {
           protocol = combinedProtoPort[1].toLowerCase();
@@ -795,27 +817,26 @@ export class WindscribeCliService {
         }
       }
 
-      const portLine = line.match(/^port\s*:\s*(\d{1,5})/i);
+      const portLine = line.match(/^port\s*[:\s]\s*(\d{1,5})\b/i);
       if (portLine && portLine[1]) {
         const p = Number.parseInt(portLine[1], 10);
         if (p >= 1 && p <= 65535) port = p;
       }
 
-      // Notice Windscribe v2.20+ prints "IP: 1.2.3.4 (public)" when disconnected and "IP: 203.0.113.5 (VPN)" when connected
-      const isPublicIpMarker = /\(public\)/i.test(line);
+      // Windscribe v2.20+ may print "IP: 1.2.3.4 (public)" when disconnected and "IP: 203.0.113.5 (VPN)" when connected
+      const isPublicIpMarker =
+        /\((?:public|real|original)\)|\b(?:public|real|original)\s*ip\b/i.test(line);
       const ipMatch = line.match(
-        /^(?:ip|vpn\s*ip|assigned\s*ip|tunnel\s*ip|external\s*ip)\s*:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})/i
+        /^(?:ip|vpn\s*ip|assigned\s*ip|tunnel\s*ip|external\s*ip)\s*:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})\b/i
       );
-      if (isPublicIpMarker && ipMatch && ipMatch[1]) {
+      if (isPublicIpMarker && ipMatch && ipMatch[1] && isValidIpv4(ipMatch[1])) {
         publicIp = ipMatch[1].trim();
       } else if (isVpnConnectedState && !isPublicIpMarker) {
-        if (ipMatch && ipMatch[1]) {
+        if (ipMatch && ipMatch[1] && isValidIpv4(ipMatch[1])) {
           assignedIp = ipMatch[1].trim();
         } else if (!assignedIp && /\bip\b/i.test(line)) {
-          const fallbackIp = line.match(
-            /\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b/
-          );
-          if (fallbackIp) {
+          const fallbackIp = line.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+          if (fallbackIp && isValidIpv4(fallbackIp[1])) {
             assignedIp = fallbackIp[1];
           }
         }
@@ -891,6 +912,17 @@ export class WindscribeCliService {
     };
   }
 
+  private stripLocationMarkers(text: string): string {
+    return text
+      .replace(/^\*+\s*/g, '')
+      .replace(
+        /\[pro\]|\(pro\)|\(disabled\)|\[disabled\]|\(10\s*gbps\)|\[10\s*gbps\]|\(10g\)|\[10g\]/gi,
+        ''
+      )
+      .replace(/\*+$/g, '')
+      .trim();
+  }
+
   public async getStatus(options?: { quietLog?: boolean; overridePath?: string }): Promise<WindscribeStatus> {
     const raw = await this.runCommand(['status'], {
       timeoutMs: 8000,
@@ -959,17 +991,24 @@ export class WindscribeCliService {
       if (!trimmed || /^[-=_*#]+$/.test(trimmed)) continue;
 
       const ipMatch = trimmed.match(/\[(\d{1,3}(?:\.\d{1,3}){3})\]/);
-      const pinnedIp = ipMatch ? ipMatch[1] : '';
-      const withoutIp = trimmed.replace(/\[[^\]]*\]/g, '').trim();
+      const pinnedIp = ipMatch && isValidIpv4(ipMatch[1]) ? ipMatch[1] : '';
+      const withoutIp = this.stripLocationMarkers(trimmed.replace(/\[[^\]]*\]/g, '').trim());
       const parts = withoutIp
         .split(' - ')
         .map((p) => p.trim())
         .filter(Boolean);
 
-      if (parts.length >= 2) {
+      if (parts.length >= 3) {
+        favorites.push({
+          city: parts[1],
+          nickname: parts.slice(2).join(' - '),
+          pinnedIp,
+          rawLine: trimmed,
+        });
+      } else if (parts.length === 2) {
         favorites.push({
           city: parts[0],
-          nickname: parts.slice(1).join(' - '),
+          nickname: parts[1],
           pinnedIp,
           rawLine: trimmed,
         });
@@ -987,14 +1026,18 @@ export class WindscribeCliService {
       const trimmed = rawLine.trim();
       if (!trimmed || /^device\s+name\s*:/i.test(trimmed) || /^[-=_*#]+$/.test(trimmed)) continue;
 
-      const match = trimmed.match(/^(.+?)\s*-\s*(\d{1,3}(?:\.\d{1,3}){3})\b/);
-      if (match) {
-        const city = match[1].trim();
+      const cleanLine = this.stripLocationMarkers(trimmed);
+      const match = cleanLine.match(/^(.+?)\s*-\s*(\d{1,3}(?:\.\d{1,3}){3})\b/);
+      if (match && isValidIpv4(match[2])) {
+        const label = match[1].trim();
+        const segs = label.split(' - ').map((s) => s.trim()).filter(Boolean);
+        const city = segs.length >= 2 ? segs[1] : label;
+        const region = segs.length >= 2 ? segs[0] : '';
         const ip = match[2].trim();
         result.push({
           city,
           ip,
-          country: classifyLocationCountry('', city),
+          country: classifyLocationCountry(region, city),
           rawLine: trimmed,
         });
       }
@@ -1047,7 +1090,13 @@ export class WindscribeCliService {
       flags: { isProOnly: boolean; isDisabled: boolean; is10Gbps: boolean },
       rawLine: string
     ) => {
-      if (!city || /^best(\s+location)?$/i.test(city) || /^best\s+location$/i.test(region)) return;
+      if (
+        !city ||
+        /^best(\s+location)?$/i.test(city) ||
+        /^best(\s+location)?$/i.test(region)
+      ) {
+        return;
+      }
       const id = `${region}::${city}::${nickname}`.toLowerCase();
       if (seenIds.has(id)) return;
       seenIds.add(id);
@@ -1073,19 +1122,21 @@ export class WindscribeCliService {
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
       if (/^[-=_*#]+$/.test(trimmed)) continue;
-      if (/^(region|country|location|city|nickname|status|best\s+location|static\s+ips?)\b/i.test(trimmed)) {
-        continue;
-      }
 
       const isProOnly =
-        /(\s\*$|\*\s*$|^\*\s+|\[pro\]|\(pro\)|\bpro\s+only\b)/i.test(trimmed);
+        /^\*+\s+|\s\*+$|\*+$|\[pro\]|\(pro\)|\bpro\s+only\b/i.test(trimmed);
       const isDisabled = /\(disabled\)|\[disabled\]/i.test(trimmed);
       const is10Gbps = /\(10\s*gbps\)|\[10\s*gbps\]|\(10g\)|\[10g\]/i.test(trimmed);
-      const lineNoMarkers = trimmed
-        .replace(/^\*+\s*/g, '')
-        .replace(/\[pro\]|\(pro\)|\(disabled\)|\[disabled\]|\(10\s*gbps\)|\[10\s*gbps\]|\(10g\)|\[10g\]/gi, '')
-        .replace(/\*+$/g, '')
-        .trim();
+      const lineNoMarkers = this.stripLocationMarkers(trimmed);
+
+      if (
+        !lineNoMarkers ||
+        /^(region|country|location|city|nickname|status|best(\s+location)?|static\s+ips?)\b/i.test(
+          lineNoMarkers
+        )
+      ) {
+        continue;
+      }
 
       // Pattern 1: Official Windscribe CLI v2 format "Region - City - Nickname"
       if (lineNoMarkers.includes(' - ')) {
@@ -1094,7 +1145,9 @@ export class WindscribeCliService {
           .map((p) => p.trim())
           .filter(Boolean);
         if (parts.length >= 3) {
-          currentRegion = parts[0];
+          if (!/^best(\s+location)?$/i.test(parts[0])) {
+            currentRegion = parts[0];
+          }
           pushLocation(
             parts[0],
             parts[1],
@@ -1104,7 +1157,6 @@ export class WindscribeCliService {
           );
           continue;
         } else if (parts.length === 2) {
-          // Best location ("Best Location - Nickname") is skipped above; otherwise "City - Nickname"
           pushLocation(
             currentRegion || parts[0],
             parts[0],
@@ -1121,8 +1173,11 @@ export class WindscribeCliService {
         .split(/\t+|\s{2,}/)
         .map((c) => c.trim())
         .filter(Boolean);
+      const isIndented = rawLine.startsWith(' ') || rawLine.startsWith('\t');
       if (cols.length >= 3) {
-        currentRegion = cols[0];
+        if (!/^best(\s+location)?$/i.test(cols[0])) {
+          currentRegion = cols[0];
+        }
         pushLocation(
           cols[0],
           cols[1],
@@ -1131,7 +1186,7 @@ export class WindscribeCliService {
           trimmed
         );
         continue;
-      } else if (cols.length === 2 && rawLine.startsWith(' ')) {
+      } else if (cols.length === 2 && isIndented) {
         pushLocation(
           currentRegion || 'Unknown',
           cols[0],
@@ -1142,8 +1197,11 @@ export class WindscribeCliService {
         continue;
       }
 
-      if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t') && cols.length === 1) {
-        currentRegion = cols[0].replace(/:$/, '').trim();
+      if (!isIndented && cols.length === 1) {
+        const regionCandidate = cols[0].replace(/:$/, '').trim();
+        if (regionCandidate && !/^best(\s+location)?$/i.test(regionCandidate)) {
+          currentRegion = regionCandidate;
+        }
       }
     }
 
@@ -1179,7 +1237,7 @@ export class WindscribeCliService {
   }
 
   public async getLocations(force = false): Promise<LocationsResult> {
-    if (!force && this.cachedLocations && this.cachedLocations.locations.length > 0) {
+    if (!force && this.cachedLocations && this.cachedLocations.supported && this.cachedLocations.locations.length > 0) {
       return this.cachedLocations;
     }
 
@@ -1190,6 +1248,7 @@ export class WindscribeCliService {
       raw.spawnErrorCode === 'WINDSCRIBE_UPDATING' ||
       raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
     ) {
+      this.lastStatus = this.parseStatusOutput(raw);
       const fallbackLocs = getFallbackWindscribeLocations();
       const warningMessageFa =
         raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED'
@@ -1211,11 +1270,43 @@ export class WindscribeCliService {
       };
     }
 
+    const combined = `${raw.stdout}\n${raw.stderr}`.trim();
+    if (NOT_LOGGED_IN_REGEX.test(combined)) {
+      this.lastStatus = this.parseStatusOutput(raw);
+      const fallbackLocs = getFallbackWindscribeLocations();
+      return {
+        locations: fallbackLocs,
+        cities: Array.from(new Set(fallbackLocs.map((l) => l.city))),
+        staticIps: [],
+        favorites: [],
+        supported: false,
+        isFallbackCatalog: true,
+        warningMessageFa:
+          'وارد حساب Windscribe نشده‌اید؛ پس از ورود در Windscribe Desktop روی تازه‌سازی سرورها بزنید.',
+        fetchedAt: new Date().toISOString(),
+      };
+    }
+
+    if (raw.timedOut || raw.exitCode !== 0) {
+      const fallbackLocs = getFallbackWindscribeLocations();
+      return {
+        locations: fallbackLocs,
+        cities: Array.from(new Set(fallbackLocs.map((l) => l.city))),
+        staticIps: [],
+        favorites: [],
+        supported: false,
+        isFallbackCatalog: true,
+        warningMessageFa: raw.timedOut
+          ? 'دریافت لیست سرورها از Windscribe بیش از حد طول کشید (فعلاً لیست پایه نمایش داده می‌شود).'
+          : OUTDATED_CLI_LOCATIONS_WARNING_FA,
+        fetchedAt: new Date().toISOString(),
+      };
+    }
+
     // Only query fav & static subcommands if primary `locations` command returned actual output
-    // (avoids unnecessary CLI invocations / GUI popups on older Windscribe versions)
     let favorites: WindscribeFavoriteLocation[] = [];
     let staticIps: WindscribeStaticIp[] = [];
-    if (raw.exitCode === 0 && raw.stdout.trim().length > 0) {
+    if (raw.stdout.trim().length > 0) {
       const [favRaw, staticRaw] = await Promise.all([
         this.runCommand(['locations', 'fav'], { timeoutMs: 8000, quietLog: true }),
         this.runCommand(['locations', 'static'], { timeoutMs: 8000, quietLog: true }),
@@ -1232,29 +1323,45 @@ export class WindscribeCliService {
         title: 'لیست زنده سرورها از ترمینال قابل خواندن نبود — استفاده از کاتالوگ پایه',
         detail: parsed.warningMessageFa,
       });
-    } else {
-      this.diagnostics.log({
-        source: 'cli',
-        level: 'success',
-        title: `دریافت ${parsed.locations.length} دیتاسنتر زنده از Windscribe (${parsed.cities.length} شهر${staticIps.length ? `، ${staticIps.length} آی‌پی ثابت` : ''})`,
-      });
+      return parsed;
     }
+
+    this.diagnostics.log({
+      source: 'cli',
+      level: 'success',
+      title: `دریافت ${parsed.locations.length} دیتاسنتر زنده از Windscribe (${parsed.cities.length} شهر${staticIps.length ? `، ${staticIps.length} آی‌پی ثابت` : ''})`,
+    });
     this.cachedLocations = parsed;
     return parsed;
   }
 
   public async getPorts(protocol: WindscribeProtocol): Promise<number[]> {
     const raw = await this.runCommand(['ports', protocol], { timeoutMs: 8000 });
-    if (raw.spawnErrorCode === 'ENOENT' || raw.exitCode !== 0) {
+    if (
+      raw.spawnErrorCode === 'ENOENT' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_UPDATING' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
+    ) {
+      this.lastStatus = this.parseStatusOutput(raw);
+      return DEFAULT_PROTOCOL_PORTS[protocol] ?? [443];
+    }
+    if (raw.exitCode !== 0 || raw.timedOut) {
       return DEFAULT_PROTOCOL_PORTS[protocol] ?? [443];
     }
 
-    const matches = raw.stdout.match(/\b\d{1,5}\b/g) ?? [];
     const ports: number[] = [];
-    for (const m of matches) {
-      const p = Number.parseInt(m, 10);
-      if (p >= 1 && p <= 65535 && !ports.includes(p)) {
-        ports.push(p);
+    for (const line of stripAnsi(raw.stdout).split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      // Accept pure port tokens or comma/space-separated port lists; reject prose/version lines
+      const cleanedLine = trimmed.replace(/^ports?(?:\s+for\s+\w+)?\s*:\s*/i, '').trim();
+      if (!/^\d{1,5}(?:[\s,;|]+\d{1,5})*$/.test(cleanedLine)) continue;
+      for (const tok of cleanedLine.split(/[\s,;|]+/)) {
+        const p = Number.parseInt(tok, 10);
+        if (p >= 1 && p <= 65535 && !ports.includes(p)) {
+          ports.push(p);
+        }
       }
     }
 
@@ -1265,7 +1372,17 @@ export class WindscribeCliService {
   }
 
   public async disconnect(maxWaitMs = 5000): Promise<WindscribeStatus> {
-    await this.runCommand(['disconnect'], { timeoutMs: 8000 });
+    const discRaw = await this.runCommand(['disconnect'], { timeoutMs: 8000 });
+    if (
+      discRaw.spawnErrorCode === 'ENOENT' ||
+      discRaw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED' ||
+      discRaw.spawnErrorCode === 'WINDSCRIBE_UPDATING' ||
+      discRaw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
+    ) {
+      const guardStatus = this.parseStatusOutput(discRaw);
+      this.lastStatus = guardStatus;
+      return guardStatus;
+    }
 
     const deadline = Date.now() + maxWaitMs;
     let status = await this.getStatus({ quietLog: true });
@@ -1293,6 +1410,15 @@ export class WindscribeCliService {
     return this.disconnect(maxWaitMs);
   }
 
+  private statusMatchesTarget(status: WindscribeStatus, targetLocation: string): boolean {
+    const t = targetLocation.trim().toLowerCase();
+    if (!t) return false;
+    if (status.nickname && status.nickname.trim().toLowerCase() === t) return true;
+    if (status.city && status.city.trim().toLowerCase() === t) return true;
+    if (status.locationRaw && status.locationRaw.toLowerCase().includes(t)) return true;
+    return false;
+  }
+
   public async connect(
     targetLocation: string,
     protocol: WindscribeProtocol,
@@ -1306,6 +1432,11 @@ export class WindscribeCliService {
     const timeoutMs = options?.timeoutMs ?? 14_000;
     const startedAt = Date.now();
     const protoArg = `${protocol}:${port}`;
+
+    const preStatus = this.lastStatus;
+    const wasAlreadyConnected =
+      preStatus?.state === 'connected' || preStatus?.state === 'connected_unverified';
+    let sawTransition = !wasAlreadyConnected;
 
     // Strictly pass args as an array: ['connect', '-n', ('static'), targetLocation, `${protocol}:${port}`]
     const cliArgs = options?.isStatic
@@ -1347,6 +1478,7 @@ export class WindscribeCliService {
       raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
     ) {
       const status = this.parseStatusOutput(raw);
+      this.lastStatus = status;
       return {
         ok: false,
         proLocked: false,
@@ -1403,7 +1535,7 @@ export class WindscribeCliService {
       };
     }
 
-    // Poll status every 850ms until Connected / *Connected, definitive Drop/Fail, or Timeout
+    // Poll status every 850ms until Connected to target / definitive Drop/Fail / Timeout
     const deadline = startedAt + timeoutMs;
     let latestStatus = await this.getStatus({ quietLog: true });
     let sawConnecting = false;
@@ -1440,22 +1572,25 @@ export class WindscribeCliService {
       }
 
       if (latestStatus.state === 'connected' || latestStatus.state === 'connected_unverified') {
-        // If connected state arrived before Windscribe populated assignedIp/protocol, do 1 quick refresh
-        if (!latestStatus.assignedIp && Date.now() + 450 < deadline) {
-          await sleep(400);
-          const refreshed = await this.getStatus({ quietLog: true });
-          if (refreshed.state === 'connected' || refreshed.state === 'connected_unverified') {
-            latestStatus = refreshed;
+        // Require either a state transition (disconnected/connecting) OR matching the target city/nickname
+        // so we never falsely report success when still attached to a previous server!
+        if (sawTransition || this.statusMatchesTarget(latestStatus, targetLocation)) {
+          if (!latestStatus.assignedIp && Date.now() + 450 < deadline) {
+            await sleep(400);
+            const refreshed = await this.getStatus({ quietLog: true });
+            if (refreshed.state === 'connected' || refreshed.state === 'connected_unverified') {
+              latestStatus = refreshed;
+            }
           }
+          return {
+            ok: true,
+            proLocked: false,
+            cancelled: false,
+            timedOut: false,
+            connectTimeMs: Date.now() - startedAt,
+            status: latestStatus,
+          };
         }
-        return {
-          ok: true,
-          proLocked: false,
-          cancelled: false,
-          timedOut: false,
-          connectTimeMs: Date.now() - startedAt,
-          status: latestStatus,
-        };
       }
 
       if (isProLockedMessage(latestStatus.rawOutput)) {
@@ -1473,12 +1608,13 @@ export class WindscribeCliService {
       const elapsed = Date.now() - startedAt;
 
       if (latestStatus.state === 'connecting' || latestStatus.state === 'disconnecting') {
+        sawTransition = true;
         sawConnecting = true;
         consecutiveDisconnected = 0;
       } else if (latestStatus.state === 'disconnected') {
+        sawTransition = true;
         consecutiveDisconnected += 1;
 
-        // Fast-fail 1: CLI itself returned non-zero and Windscribe is still Disconnected after 2.5s
         if (raw.exitCode !== 0 && elapsed >= 2500) {
           return {
             ok: false,
@@ -1491,7 +1627,6 @@ export class WindscribeCliService {
           };
         }
 
-        // Fast-fail 2: Windscribe entered Connecting, then dropped back to Disconnected for 2 consecutive polls
         if (sawConnecting && consecutiveDisconnected >= 2 && elapsed >= 2500) {
           return {
             ok: false,
@@ -1504,7 +1639,6 @@ export class WindscribeCliService {
           };
         }
 
-        // Fast-fail 3: `connect -n` returned 0 but Windscribe never entered Connecting after 5.5s (5 polls)
         if (!sawConnecting && consecutiveDisconnected >= 5 && elapsed >= 5500) {
           return {
             ok: false,
@@ -1522,7 +1656,10 @@ export class WindscribeCliService {
       latestStatus = await this.getStatus({ quietLog: true });
     }
 
-    if (latestStatus.state === 'connected' || latestStatus.state === 'connected_unverified') {
+    if (
+      (latestStatus.state === 'connected' || latestStatus.state === 'connected_unverified') &&
+      (sawTransition || this.statusMatchesTarget(latestStatus, targetLocation))
+    ) {
       return {
         ok: true,
         proLocked: false,
@@ -1558,6 +1695,7 @@ export class WindscribeCliService {
       raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
     ) {
       const status = this.parseStatusOutput(raw);
+      this.lastStatus = status;
       return {
         status: 'error',
         messageFa: status.issueMessageFa,
@@ -1573,7 +1711,12 @@ export class WindscribeCliService {
       };
     }
 
-    if (isProLockedMessage(combined) || /free\s+user|not\s+available|only\s+for\s+pro/i.test(combined)) {
+    if (
+      isProLockedMessage(combined) ||
+      /\b(?:free\s+user|only\s+for\s+pro|not\s+available\s+(?:for|on|to)\s+(?:free|your\s+plan))\b/i.test(
+        combined
+      )
+    ) {
       return {
         status: 'pro_required',
         messageFa: 'تعویض آی‌پی برای حساب رایگان یا این لوکیشن در دسترس نیست (نیازمند اشتراک Pro).',
@@ -1615,6 +1758,7 @@ export class WindscribeCliService {
       raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
     ) {
       const status = this.parseStatusOutput(raw);
+      this.lastStatus = status;
       return {
         status: 'error',
         messageFa: status.issueMessageFa,
@@ -1630,7 +1774,12 @@ export class WindscribeCliService {
       };
     }
 
-    if (isProLockedMessage(combined) || /free\s+user|not\s+available|only\s+for\s+pro/i.test(combined)) {
+    if (
+      isProLockedMessage(combined) ||
+      /\b(?:free\s+user|only\s+for\s+pro|not\s+available\s+(?:for|on|to)\s+(?:free|your\s+plan))\b/i.test(
+        combined
+      )
+    ) {
       return {
         status: 'pro_required',
         messageFa: 'ذخیره آی‌پی ثابت (Favorite IP) در این نسخه/پلن در دسترس نیست.',

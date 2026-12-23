@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -67,6 +67,7 @@ interface DashboardTabProps {
   updater: UpdaterStatus;
   detectingCarrier: boolean;
   connectingAction: boolean;
+  connectingCity: string;
   probingTunnel: boolean;
   ipActionBusy: 'rotate' | 'fav' | null;
   onRedetectCarrier: () => void;
@@ -90,6 +91,7 @@ interface DashboardTabProps {
   onOpenSettings: () => void;
   onOpenServers: () => void;
   onLaunchWindscribe: () => void;
+  onRetryStatus: () => void;
   onOpenExternal: (url: string) => void;
   onDownloadUpdate: () => void;
   onCancelUpdateDownload: () => void;
@@ -174,6 +176,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   updater,
   detectingCarrier,
   connectingAction,
+  connectingCity,
   probingTunnel,
   ipActionBusy,
   onRedetectCarrier,
@@ -192,6 +195,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   onOpenSettings,
   onOpenServers,
   onLaunchWindscribe,
+  onRetryStatus,
   onOpenExternal,
   onDownloadUpdate,
   onCancelUpdateDownload,
@@ -199,7 +203,6 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 }) => {
   const [scanMode, setScanMode] = useState<BenchmarkMode>('quick');
   const [scanCountry, setScanCountry] = useState<CountryFilterId>('all');
-  const [connectingCity, setConnectingCity] = useState<string>('');
   const [carrierDrawerOpen, setCarrierDrawerOpen] = useState(false);
   const [extrasOpen, setExtrasOpen] = useState(false);
   const [extrasTab, setExtrasTab] = useState<'guide' | 'manual'>('guide');
@@ -209,17 +212,17 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
   const isConnected =
     vpnStatus.state === 'connected' || vpnStatus.state === 'connected_unverified';
+  const isDisconnecting = vpnStatus.state === 'disconnecting';
   const isConnecting = vpnStatus.state === 'connecting' || connectingAction;
   const isScanning = Boolean(benchmark?.active);
   const isPausedConfirm = Boolean(benchmark?.pausedForConfirmation);
   const cliReady =
     vpnStatus.cliInstalled && vpnStatus.loggedIn && vpnStatus.issue === 'none';
-
-  useEffect(() => {
-    if (!isConnecting) {
-      setConnectingCity('');
-    }
-  }, [isConnecting]);
+  const hasConnectedWarning =
+    isConnected &&
+    (vpnStatus.unverifiedTunnel ||
+      vpnStatus.networkDisruptionWarning ||
+      (lastTunnelProbe !== null && !lastTunnelProbe.ok));
 
   const preset = CARRIER_PRESETS[carrier.carrierId];
   const checkedCount = useMemo(() => {
@@ -273,6 +276,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       ),
     [locations.locations, proLockedCities, scanCountry, settings.quickScanCount]
   );
+
+  const activeScanPreview = scanMode === 'quick' ? quickPreview : deepPreview;
 
   const progressPct = useMemo(() => {
     if (!benchmark || benchmark.total <= 0) return 0;
@@ -347,6 +352,16 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         ? '۵ کشور'
         : getCountryLabelFa(scanCountry);
 
+  const scanningScopeLabel = benchmark
+    ? benchmark.countryScope === 'all'
+      ? ''
+      : benchmark.countryScope === 'top5'
+        ? '۵ کشور'
+        : getCountryLabelFa(benchmark.countryScope)
+    : selectedScopeLabel;
+
+  const hasValidTarget = Boolean(activeTarget.city && activeTarget.connectTarget);
+
   const handleOrbClick = () => {
     if (isScanning && !isPausedConfirm) {
       onCancelBenchmark();
@@ -356,33 +371,37 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       onDisconnect();
       return;
     }
-    if (!cliReady || isConnecting) return;
-    setConnectingCity(activeTarget.city);
+    if (!cliReady || isConnecting || isDisconnecting || !hasValidTarget) return;
     onConnect(activeTarget.city, activeTarget.protocol, activeTarget.port, {
       connectTarget: activeTarget.connectTarget,
       nickname: activeTarget.nickname,
     });
   };
 
-  // Orb visual states
-  const orbBusy = (isConnecting || (isScanning && !isPausedConfirm)) && !isConnected;
-  const orbRingColor = isConnected
-    ? 'bg-emerald-500/20 dark:bg-emerald-500/25'
-    : orbBusy
-      ? 'bg-amber-500/20 dark:bg-amber-500/20'
+  // Orb visual states: active scanning (not paused) takes precedence over connected so user sees stop control clearly
+  const showScanningOrb = isScanning && !isPausedConfirm;
+  const orbBusy = showScanningOrb || isConnecting || isDisconnecting;
+  const orbRingColor = orbBusy
+    ? 'bg-amber-500/20 dark:bg-amber-500/20'
+    : isConnected
+      ? hasConnectedWarning
+        ? 'bg-amber-500/20 dark:bg-amber-500/25'
+        : 'bg-emerald-500/20 dark:bg-emerald-500/25'
       : 'bg-blue-500/15 dark:bg-blue-500/20';
 
-  const orbSurfaceClass = isConnected
-    ? 'bg-gradient-to-b from-[#10B981] to-[#059669] shadow-orb-connected text-white hover:from-[#059669] hover:to-[#047857]'
-    : orbBusy
-      ? 'bg-gradient-to-b from-[#F59E0B] to-[#D97706] shadow-orb-busy text-white'
-      : !cliReady
+  const orbSurfaceClass = showScanningOrb || isConnecting || isDisconnecting
+    ? 'bg-gradient-to-b from-[#F59E0B] to-[#D97706] shadow-orb-busy text-white'
+    : isConnected
+      ? hasConnectedWarning
+        ? 'bg-gradient-to-b from-[#F59E0B] to-[#D97706] shadow-orb-busy text-white hover:from-[#D97706] hover:to-[#B45309]'
+        : 'bg-gradient-to-b from-[#10B981] to-[#059669] shadow-orb-connected text-white hover:from-[#059669] hover:to-[#047857]'
+      : !cliReady || !hasValidTarget
         ? 'bg-slate-200 text-slate-400 dark:bg-white/[0.08] dark:text-slate-500 cursor-not-allowed'
         : 'bg-gradient-to-b from-[#3B82F6] to-[#1D4ED8] shadow-orb-ready text-white hover:from-[#2563EB] hover:to-[#1E40AF]';
 
   const activeServerTitle = isConnected
     ? vpnStatus.city || vpnStatus.locationRaw || 'سرور امن'
-    : activeTarget.city;
+    : activeTarget.city || (activeTarget.isProOnly ? 'همه سرورها قفل هستند' : 'سروری یافت نشد');
 
   const activeServerSub = isConnected
     ? vpnStatus.nickname || ''
@@ -524,9 +543,35 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
       )}
 
       {vpnStatus.cliInstalled && vpnStatus.issue === 'not_logged_in' && (
-        <div className="rounded-2xl border border-amber-500/25 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 flex items-center gap-2.5 text-xs text-amber-900 dark:text-amber-200">
-          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-          <span>ابتدا داخل برنامه Windscribe وارد حساب کاربری خود شوید.</span>
+        <div className="rounded-2xl border border-amber-500/25 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>ابتدا داخل برنامه Windscribe وارد حساب کاربری خود شوید.</span>
+          </div>
+          <button
+            type="button"
+            onClick={onLaunchWindscribe}
+            className="rounded-full bg-amber-600 hover:bg-amber-700 text-white px-3.5 py-1 text-xs font-medium shrink-0"
+          >
+            باز کردن Windscribe
+          </button>
+        </div>
+      )}
+
+      {vpnStatus.cliInstalled && vpnStatus.issue === 'error' && (
+        <div className="rounded-2xl border border-rose-500/25 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-rose-900 dark:text-rose-200 max-w-2xl">
+            <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+            <span>{vpnStatus.issueMessageFa || 'خطا در ارتباط با Windscribe CLI.'}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onRetryStatus}
+            className="rounded-full bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-1 text-xs font-medium shrink-0 inline-flex items-center gap-1"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>تلاش مجدد</span>
+          </button>
         </div>
       )}
 
@@ -572,7 +617,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                       className={`rounded-full px-3 py-1 text-xs font-medium transition-all ${
                         active
                           ? 'bg-[#2563EB] text-white shadow-sm'
-                          : 'bg-white text-slate-700 border border-slate-200/80 hover:border-slate-300 dark:bg-white/[0.05] dark:text-slate-300 dark:border-white/[0.08]'
+                          : 'bg-white text-slate-700 border border-slate-200/80 hover:border-slate-300 dark:bg-white/[0.05] dark:text-slate-300 dark:border-white/[0.08] dark:hover:bg-white/[0.1] dark:hover:border-white/20'
                       }`}
                     >
                       {CARRIER_PRESETS[cid].shortLabel}
@@ -584,7 +629,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   type="button"
                   disabled={detectingCarrier}
                   onClick={onRedetectCarrier}
-                  className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium bg-white dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                  className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium bg-white dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 dark:hover:bg-white/[0.1] transition-colors"
                 >
                   <RefreshCw className={`w-3 h-3 ${detectingCarrier ? 'animate-spin' : ''}`} />
                   <span>تشخیص مجدد</span>
@@ -615,11 +660,11 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           {/* Outer breathing halo */}
           <div
             className={`absolute w-44 h-44 rounded-full transition-all duration-500 ${orbRingColor} ${
-              isConnected ? 'animate-orb-breathe' : orbBusy ? 'animate-pulse' : 'scale-95 opacity-60'
+              isConnected && !orbBusy ? 'animate-orb-breathe' : orbBusy ? 'animate-pulse' : 'scale-95 opacity-60'
             }`}
           />
 
-          {/* Silky rotating arc ring when connecting or scanning */}
+          {/* Silky rotating arc ring when connecting, disconnecting, or scanning */}
           {orbBusy && (
             <svg
               className="absolute w-44 h-44 animate-orb-spin pointer-events-none"
@@ -644,20 +689,31 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           <button
             id="btn-hero-orb"
             type="button"
-            disabled={!cliReady && !isConnected && !isScanning}
+            disabled={(!cliReady || !hasValidTarget) && !isConnected && !showScanningOrb}
             onClick={handleOrbClick}
-            className={`relative z-10 w-36 h-36 rounded-full flex flex-col items-center justify-center gap-1.5 transition-all duration-200 active:scale-[0.95] cursor-pointer ${orbSurfaceClass}`}
+            className={`relative z-10 w-36 h-36 rounded-full flex flex-col items-center justify-center gap-1.5 transition-all duration-200 active:scale-[0.95] cursor-pointer disabled:cursor-not-allowed ${orbSurfaceClass}`}
           >
-            {isConnected ? (
-              <>
-                <ShieldCheck className="w-10 h-10 stroke-[1.9]" />
-                <span className="text-sm font-bold tracking-tight">متصل هستی</span>
-                <span className="text-[10px] opacity-80">برای قطع کلیک کن</span>
-              </>
-            ) : isScanning && !isPausedConfirm ? (
+            {showScanningOrb ? (
               <>
                 <Square className="w-8 h-8 fill-current" />
                 <span className="text-xs font-bold">توقف اسکن</span>
+              </>
+            ) : isDisconnecting ? (
+              <>
+                <Loader2 className="w-9 h-9 animate-spin" />
+                <span className="text-xs font-bold">در حال قطع...</span>
+              </>
+            ) : isConnected ? (
+              <>
+                {hasConnectedWarning ? (
+                  <AlertTriangle className="w-10 h-10 stroke-[1.9]" />
+                ) : (
+                  <ShieldCheck className="w-10 h-10 stroke-[1.9]" />
+                )}
+                <span className="text-sm font-bold tracking-tight">
+                  {hasConnectedWarning ? 'متصل (نیازمند بررسی)' : 'متصل هستی'}
+                </span>
+                <span className="text-[10px] opacity-80">برای قطع کلیک کن</span>
               </>
             ) : isConnecting ? (
               <>
@@ -679,25 +735,29 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         {/* Plain-Language Headline & Calm Inline Stats */}
         <div className="space-y-2.5 max-w-lg">
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-            {isConnected
-              ? `متصل به ${activeServerTitle}`
-              : isConnecting
-                ? `در حال اتصال به ${connectingCity || activeTarget.city}...`
-                : isScanning && !isPausedConfirm
-                  ? selectedScopeLabel
-                    ? `در حال اسکن سرورهای ${selectedScopeLabel}...`
-                    : 'در حال پیدا کردن بهترین سرور...'
-                  : `آماده اتصال به ${activeServerTitle}`}
+            {showScanningOrb
+              ? scanningScopeLabel
+                ? `در حال اسکن سرورهای ${scanningScopeLabel}...`
+                : 'در حال پیدا کردن بهترین سرور...'
+              : isDisconnecting
+                ? 'در حال قطع اتصال VPN...'
+                : isConnected
+                  ? `متصل به ${activeServerTitle}`
+                  : isConnecting
+                    ? `در حال اتصال به ${connectingCity || vpnStatus.city || 'سرور انتخاب‌شده'}...`
+                    : hasValidTarget
+                      ? `آماده اتصال به ${activeServerTitle}`
+                      : activeServerTitle}
           </h1>
 
           <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
-            {!isConnected && selectedScopeLabel && (
+            {!isConnected && !showScanningOrb && selectedScopeLabel && (
               <span className="rounded-full bg-blue-600/10 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300 px-3 py-1 font-semibold">
                 {selectedScopeLabel}
               </span>
             )}
 
-            {activeServerSub && (
+            {activeServerSub && !showScanningOrb && (
               <span className="rounded-full bg-slate-100 dark:bg-white/[0.06] px-3 py-1 font-mono-ltr text-slate-600 dark:text-slate-300">
                 {activeServerSub}
               </span>
@@ -718,21 +778,27 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             {isConnected && (
               <button
                 type="button"
-                disabled={probingTunnel}
+                disabled={probingTunnel || isScanning || isConnecting || isDisconnecting}
                 onClick={onProbeTunnel}
                 title="تست مجدد سرعت و پینگ"
-                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 px-3 py-1 text-emerald-700 dark:text-emerald-300 font-medium transition-colors"
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                  hasConnectedWarning
+                    ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 text-amber-700 dark:text-amber-300'
+                    : 'bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                }`}
               >
                 <Activity className={`w-3 h-3 ${probingTunnel ? 'animate-pulse' : ''}`} />
                 {lastTunnelProbe?.ok && lastTunnelProbe.avgLatencyMs !== null ? (
                   <span className="font-mono-ltr">{lastTunnelProbe.avgLatencyMs} ms</span>
+                ) : lastTunnelProbe && !lastTunnelProbe.ok ? (
+                  <span>تست ناموفق</span>
                 ) : (
                   <span>تست اتصال</span>
                 )}
               </button>
             )}
 
-            {!isConnected && activeTarget.isProven && (
+            {!isConnected && !showScanningOrb && activeTarget.isProven && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 px-3 py-1 font-medium">
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>
@@ -742,18 +808,16 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               </span>
             )}
 
-            {!isConnected && !activeTarget.isProven && activeTarget.isProOnly && (
+            {!isConnected && !showScanningOrb && !activeTarget.isProven && activeTarget.isProOnly && (
               <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 px-3 py-1 font-medium">
                 <Lock className="w-3 h-3" />
                 <span>نیازمند اشتراک Pro</span>
               </span>
             )}
 
-            {!isConnected && !activeTarget.isProven && !activeTarget.isProOnly && (
+            {!isConnected && !showScanningOrb && !activeTarget.isProven && !activeTarget.isProOnly && hasValidTarget && (
               <span className="text-slate-500 dark:text-slate-400">
-                {selectedScopeLabel
-                  ? `پیشنهاد برای ${carrier.carrierNameFa || preset.nameFa}`
-                  : `پیشنهاد هوشمند برای ${carrier.carrierNameFa || preset.nameFa}`}
+                پیشنهاد هوشمند برای {carrier.carrierNameFa || preset.nameFa}
               </span>
             )}
           </div>
@@ -765,8 +829,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <button
               id="btn-feedback-up"
               type="button"
+              disabled={isScanning || isConnecting || isDisconnecting}
               onClick={() => onSubmitFeedback(true)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/80 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20 dark:border-emerald-500/25 dark:text-emerald-300 px-3.5 py-1.5 text-xs font-medium transition-all active:scale-[0.97]"
+              className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/80 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20 dark:border-emerald-500/25 dark:text-emerald-300 px-3.5 py-1.5 text-xs font-medium transition-all active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <ThumbsUp className="w-3.5 h-3.5" />
               <span>خوب بود</span>
@@ -774,8 +839,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <button
               id="btn-feedback-down"
               type="button"
+              disabled={isScanning || isConnecting || isDisconnecting}
               onClick={() => onSubmitFeedback(false)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 dark:bg-rose-500/10 dark:hover:bg-rose-500/20 dark:border-rose-500/25 dark:text-rose-300 px-3.5 py-1.5 text-xs font-medium transition-all active:scale-[0.97]"
+              className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 dark:bg-rose-500/10 dark:hover:bg-rose-500/20 dark:border-rose-500/25 dark:text-rose-300 px-3.5 py-1.5 text-xs font-medium transition-all active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <ThumbsDown className="w-3.5 h-3.5" />
               <span>کند بود</span>
@@ -783,9 +849,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <button
               id="btn-ip-rotate"
               type="button"
-              disabled={ipActionBusy !== null}
+              disabled={ipActionBusy !== null || isScanning || isConnecting || isDisconnecting}
               onClick={onRotateIp}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] dark:border-white/[0.08] dark:text-slate-200 px-3.5 py-1.5 text-xs font-medium transition-all"
+              className="inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] dark:border-white/[0.08] dark:text-slate-200 px-3.5 py-1.5 text-xs font-medium transition-all disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <RotateCw className={`w-3.5 h-3.5 ${ipActionBusy === 'rotate' ? 'animate-spin' : ''}`} />
               <span>آی‌پی جدید</span>
@@ -793,9 +859,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <button
               id="btn-ip-fav"
               type="button"
-              disabled={ipActionBusy !== null}
+              disabled={ipActionBusy !== null || isScanning || isConnecting || isDisconnecting}
               onClick={onFavoriteIp}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] dark:border-white/[0.08] dark:text-slate-200 px-3.5 py-1.5 text-xs font-medium transition-all"
+              className="inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] dark:border-white/[0.08] dark:text-slate-200 px-3.5 py-1.5 text-xs font-medium transition-all disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Star className={`w-3.5 h-3.5 ${ipActionBusy === 'fav' ? 'animate-pulse text-amber-400' : ''}`} />
               <span>ذخیره</span>
@@ -821,7 +887,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               <button
                 id="btn-start-benchmark"
                 type="button"
-                disabled={!cliReady || isConnecting}
+                disabled={!cliReady || isConnecting || isDisconnecting || activeScanPreview.locationCount === 0}
                 onClick={() => onStartBenchmark(scanMode, scanCountry)}
                 className="fluent-btn-secondary rounded-full px-5 py-2.5 text-xs font-semibold"
               >
@@ -843,7 +909,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 className={`rounded-full px-3.5 py-1.5 font-semibold transition-all ${
                   scanMode === 'quick'
                     ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E293B] dark:text-white'
-                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
+                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                 }`}
               >
                 سریع
@@ -855,7 +921,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 className={`rounded-full px-3.5 py-1.5 font-semibold transition-all ${
                   scanMode === 'deep'
                     ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E293B] dark:text-white'
-                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
+                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                 }`}
               >
                 عمیق
@@ -997,11 +1063,15 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.05]">
                   {benchmark.candidates.map((cand) => {
                     const isWinner = benchmark.winner?.id === cand.id;
-                    const failoverChanged = Boolean(
-                      cand.actualProtocol &&
-                        (cand.actualProtocol !== cand.protocol ||
-                          (cand.actualPort && cand.actualPort !== cand.port))
-                    );
+                    const rowProto = (cand.actualProtocol || cand.protocol) as WindscribeProtocol;
+                    const rowPort =
+                      cand.actualPort && cand.actualPort > 0 ? cand.actualPort : cand.port;
+                    const failoverChanged =
+                      (cand.actualProtocol && cand.actualProtocol !== cand.protocol) ||
+                      (cand.actualPort !== undefined &&
+                        cand.actualPort !== null &&
+                        cand.actualPort > 0 &&
+                        cand.actualPort !== cand.port);
                     return (
                       <tr
                         key={cand.id}
@@ -1032,8 +1102,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                           </div>
                           {failoverChanged && (
                             <div className="font-mono-ltr text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">
-                              {cand.protocol}:{cand.port} → {cand.actualProtocol}:
-                              {cand.actualPort ?? cand.port}
+                              {cand.protocol}:{cand.port} → {rowProto}:{rowPort}
                             </div>
                           )}
                         </td>
@@ -1062,7 +1131,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                               </span>
                               {cand.throughputMbps !== null &&
                                 cand.throughputMbps !== undefined && (
-                                  <span className="text-[10px] text-blue-600 dark:text-blue-400 mr-1.5">
+                                  <span className="text-[10px] text-blue-600 dark:text-blue-400 ml-1.5">
                                     • {cand.throughputMbps} Mbps
                                   </span>
                                 )}
@@ -1077,15 +1146,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                         <td className="py-2.5 text-left">
                           <button
                             type="button"
-                            disabled={isScanning || isConnecting || cand.status === 'pro_locked'}
+                            disabled={!cliReady || isScanning || isConnecting || isDisconnecting || cand.status === 'pro_locked'}
                             onClick={() => {
-                              setConnectingCity(cand.city);
-                              onConnect(cand.city, cand.protocol, cand.port, {
+                              onConnect(cand.city, rowProto, rowPort, {
                                 connectTarget: cand.connectTarget,
                                 nickname: cand.nickname,
                               });
                             }}
-                            className="rounded-full border border-slate-200 dark:border-white/[0.1] px-3 py-1 text-[11px] font-medium hover:bg-[#2563EB] hover:text-white hover:border-[#2563EB] disabled:opacity-40 transition-colors"
+                            className="rounded-full border border-slate-200 dark:border-white/[0.1] px-3 py-1 text-[11px] font-medium hover:bg-[#2563EB] hover:text-white hover:border-[#2563EB] dark:hover:bg-[#2563EB] dark:hover:border-[#2563EB] dark:hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                           >
                             اتصال
                           </button>
@@ -1136,7 +1204,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   className={`rounded-full px-3.5 py-1.5 font-medium transition-all ${
                     extrasTab === 'guide'
                       ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E293B] dark:text-white'
-                      : 'text-slate-500 dark:text-slate-400'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
                   تنظیمات پیشنهادی ({preset.shortLabel})
@@ -1147,7 +1215,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   className={`rounded-full px-3.5 py-1.5 font-medium transition-all ${
                     extrasTab === 'manual'
                       ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E293B] dark:text-white'
-                      : 'text-slate-500 dark:text-slate-400'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
                   انتخاب دستی
@@ -1170,19 +1238,20 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   const tipKey = `${carrier.carrierId}:${tip.id}`;
                   const checked = Boolean(settings.checkedGuiTips[tipKey]);
                   return (
-                    <label
+                    <button
                       key={tip.id}
-                      className={`flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition-colors ${
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked}
+                      onClick={() => onToggleGuiTip(tipKey, !checked)}
+                      className={`w-full text-right flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition-colors ${
                         checked
                           ? 'bg-slate-50/70 border-slate-200/60 opacity-70 dark:bg-white/[0.02] dark:border-white/[0.05]'
-                          : 'bg-slate-50/40 border-slate-200/80 hover:border-blue-400/40 dark:bg-[#0A0F1A]/70 dark:border-white/[0.06]'
+                          : 'bg-slate-50/40 border-slate-200/80 hover:border-blue-400/40 dark:bg-[#0A0F1A]/70 dark:border-white/[0.06] dark:hover:border-blue-400/40'
                       }`}
                     >
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checked}
-                        onClick={() => onToggleGuiTip(tipKey, !checked)}
+                      <span
+                        aria-hidden="true"
                         className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
                           checked
                             ? 'bg-[#2563EB] border-[#2563EB] text-white'
@@ -1190,7 +1259,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                         }`}
                       >
                         {checked && <Check className="w-3.5 h-3.5" />}
-                      </button>
+                      </span>
 
                       <div className="flex-1 min-w-0">
                         <span
@@ -1211,7 +1280,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                           </div>
                         )}
                       </div>
-                    </label>
+                    </button>
                   );
                 })}
               </div>
@@ -1219,10 +1288,15 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               activeCustomLoc && (
                 <div className="flex flex-wrap items-end gap-3">
                   <div className="flex-1 min-w-[200px]">
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    <label
+                      htmlFor="custom-server-select"
+                      className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                    >
                       سرور
                     </label>
                     <select
+                      id="custom-server-select"
+                      aria-label="انتخاب سرور دستی"
                       value={activeCustomLoc.id}
                       onChange={(e) => setCustomTargetId(e.target.value)}
                       className="fluent-input w-full font-mono-ltr text-xs"
@@ -1238,10 +1312,15 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                     </select>
                   </div>
                   <div className="w-32">
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    <label
+                      htmlFor="custom-proto-select"
+                      className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                    >
                       پروتکل
                     </label>
                     <select
+                      id="custom-proto-select"
+                      aria-label="انتخاب پروتکل دستی"
                       value={customProto}
                       onChange={(e) => {
                         const nextP = e.target.value as WindscribeProtocol;
@@ -1258,10 +1337,15 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                     </select>
                   </div>
                   <div className="w-24">
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    <label
+                      htmlFor="custom-port-select"
+                      className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                    >
                       پورت
                     </label>
                     <select
+                      id="custom-port-select"
+                      aria-label="انتخاب پورت دستی"
                       value={customPort}
                       onChange={(e) => setCustomPort(Number(e.target.value))}
                       className="fluent-input w-full font-mono-ltr text-xs"
@@ -1275,9 +1359,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={!cliReady || isConnecting || isScanning}
+                    disabled={!cliReady || isConnecting || isDisconnecting || isScanning}
                     onClick={() => {
-                      setConnectingCity(activeCustomLoc.city);
                       onConnect(activeCustomLoc.city, customProto, customPort, {
                         connectTarget: activeCustomLoc.connectTarget,
                         nickname: activeCustomLoc.nickname,

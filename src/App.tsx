@@ -87,7 +87,7 @@ const INITIAL_LOCATIONS: LocationsResult = {
 
 const INITIAL_UPDATER: UpdaterStatus = {
   phase: 'idle',
-  currentVersion: '1.3.2',
+  currentVersion: '1.3.3',
   installMode: 'setup',
   repo: 'amirabbassaberi6-sys/windguide',
   hasSavedToken: false,
@@ -116,10 +116,20 @@ export default function App() {
   const [detectingCarrier, setDetectingCarrier] = useState(false);
   const [refreshingLocations, setRefreshingLocations] = useState(false);
   const [connectingAction, setConnectingAction] = useState(false);
+  const [connectingCity, setConnectingCity] = useState('');
   const [probingTunnel, setProbingTunnel] = useState(false);
   const [ipActionBusy, setIpActionBusy] = useState<'rotate' | 'fav' | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const keepConnectedBtnRef = useRef<HTMLButtonElement | null>(null);
+  const liveEventRef = useRef({
+    carrier: false,
+    status: false,
+    benchmark: false,
+    history: false,
+    probe: false,
+    updater: false,
+  });
 
   const dismissToast = useCallback((id: string) => {
     const timer = toastTimersRef.current.get(id);
@@ -169,31 +179,50 @@ export default function App() {
 
     unsubs.push(
       window.windGuide.onCarrierUpdated((nextCarrier) => {
-        if (mounted) setCarrier(nextCarrier);
+        if (mounted) {
+          liveEventRef.current.carrier = true;
+          setCarrier(nextCarrier);
+        }
       }),
       window.windGuide.onStatusUpdated((nextStatus) => {
-        if (mounted) setVpnStatus(nextStatus);
+        if (mounted) {
+          liveEventRef.current.status = true;
+          setVpnStatus(nextStatus);
+        }
       }),
       window.windGuide.onBenchmarkProgress((progress) => {
-        if (mounted) setBenchmark(progress);
+        if (mounted) {
+          liveEventRef.current.benchmark = true;
+          setBenchmark(progress);
+        }
       }),
       window.windGuide.onLogAppended((entry) => {
         if (mounted) {
-          setLogs((prev) => [...prev.slice(-349), entry]);
+          setLogs((prev) => {
+            if (prev.some((x) => x.id === entry.id)) return prev;
+            return [...prev.slice(-349), entry];
+          });
         }
       }),
       window.windGuide.onHistoryUpdated((payload) => {
         if (mounted) {
+          liveEventRef.current.history = true;
           setHistory(payload.history);
           setRecommendation(payload.recommendation);
           setProLockedCities(payload.proLockedCities);
         }
       }),
       window.windGuide.onTunnelProbeUpdated((probe) => {
-        if (mounted) setLastTunnelProbe(probe);
+        if (mounted) {
+          liveEventRef.current.probe = true;
+          setLastTunnelProbe(probe);
+        }
       }),
       window.windGuide.onUpdaterStatus((nextUpdater) => {
-        if (mounted) setUpdater(nextUpdater);
+        if (mounted) {
+          liveEventRef.current.updater = true;
+          setUpdater(nextUpdater);
+        }
       })
     );
 
@@ -202,16 +231,24 @@ export default function App() {
       .then((data) => {
         if (!mounted) return;
         setSettings(data.settings);
-        setCarrier(data.carrier);
-        setVpnStatus(data.vpnStatus);
+        if (!liveEventRef.current.carrier) setCarrier(data.carrier);
+        if (!liveEventRef.current.status) setVpnStatus(data.vpnStatus);
         setLocations(data.locations);
-        setHistory(data.history);
-        setProLockedCities(data.proLockedCities);
-        setRecommendation(data.recommendation);
-        setBenchmark(data.benchmark);
-        setLogs(data.logs);
-        setLastTunnelProbe(data.lastTunnelProbe);
-        setUpdater(data.updater);
+        if (!liveEventRef.current.history) {
+          setHistory(data.history);
+          setProLockedCities(data.proLockedCities);
+          setRecommendation(data.recommendation);
+        }
+        if (!liveEventRef.current.benchmark) setBenchmark(data.benchmark);
+        setLogs((prev) => {
+          const byId = new Map<string, DiagnosticLogEntry>();
+          for (const item of [...data.logs, ...prev]) {
+            byId.set(item.id, item);
+          }
+          return Array.from(byId.values()).slice(-350);
+        });
+        if (!liveEventRef.current.probe) setLastTunnelProbe(data.lastTunnelProbe);
+        if (!liveEventRef.current.updater) setUpdater(data.updater);
       })
       .catch((err) => {
         if (mounted) {
@@ -292,6 +329,16 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const handleRetryStatus = useCallback(async () => {
+    if (!window.windGuide) return;
+    try {
+      const next = await window.windGuide.getStatus();
+      setVpnStatus(next);
+    } catch (err) {
+      pushToast('error', `خطا در بررسی وضعیت Windscribe: ${(err as Error).message}`);
+    }
+  }, [pushToast]);
+
   const handleSelectManualCarrier = useCallback(
     async (carrierId: CarrierId | null) => {
       if (!window.windGuide) return;
@@ -316,6 +363,7 @@ export default function App() {
     ) => {
       if (!window.windGuide) return;
       setConnectingAction(true);
+      setConnectingCity(city);
       setActiveTab('dashboard');
       const label = options?.nickname ? `${city} (${options.nickname})` : city;
       try {
@@ -323,9 +371,11 @@ export default function App() {
         setVpnStatus(res.status);
         if (res.tunnelProbe) setLastTunnelProbe(res.tunnelProbe);
         if (res.ok) {
+          const actualProto = res.status.protocol || protocol;
+          const actualPort = res.status.port ?? port;
           pushToast(
             'success',
-            `متصل به ${label} (${protocol}:${port})${res.tunnelProbe?.avgLatencyMs ? ` — پینگ ${res.tunnelProbe.avgLatencyMs}ms` : ''}`
+            `متصل به ${res.status.city || label} (${actualProto}:${actualPort})${res.tunnelProbe?.avgLatencyMs ? ` — پینگ ${res.tunnelProbe.avgLatencyMs}ms` : ''}`
           );
         } else if (res.proLocked) {
           pushToast('warn', res.errorFa || `سرور ${label} نیازمند اشتراک Pro است.`);
@@ -336,6 +386,7 @@ export default function App() {
         pushToast('error', `خطا در اتصال به ${label}: ${(err as Error).message}`);
       } finally {
         setConnectingAction(false);
+        setConnectingCity('');
       }
     },
     [pushToast]
@@ -374,8 +425,13 @@ export default function App() {
       try {
         const finalProgress = await window.windGuide.startBenchmark(mode, countryScope);
         setBenchmark(finalProgress);
-        if (finalProgress.winner) {
-          if (finalProgress.stoppedByUserChoice) {
+        if (!finalProgress.active && finalProgress.winner) {
+          const reconnectFailed =
+            finalProgress.phaseTextFa.includes('انجام نشد') ||
+            finalProgress.phaseTextFa.includes('لغو گردید');
+          if (reconnectFailed) {
+            pushToast('warn', finalProgress.phaseTextFa);
+          } else if (finalProgress.stoppedByUserChoice) {
             pushToast(
               'success',
               `اسکن متوقف شد — متصل به ${finalProgress.winner.city} باقی ماندید (${finalProgress.winner.avgLatencyMs}ms)`
@@ -414,6 +470,19 @@ export default function App() {
     },
     [pushToast]
   );
+
+  useEffect(() => {
+    if (!benchmark?.pausedForConfirmation || !benchmark.pausedCandidate) return;
+    keepConnectedBtnRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        void handleRespondBenchmark('stop');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [benchmark?.pausedForConfirmation, benchmark?.pausedCandidate, handleRespondBenchmark]);
 
   const handleProbeTunnel = useCallback(async () => {
     if (!window.windGuide) return;
@@ -478,8 +547,12 @@ export default function App() {
   const handleSubmitFeedback = useCallback(
     async (positive: boolean) => {
       if (!window.windGuide) return;
+      const city = vpnStatus.city.trim();
+      if (!city) {
+        pushToast('warn', 'نام سرور فعال هنوز مشخص نیست؛ چند لحظه بعد دوباره امتحان کنید.');
+        return;
+      }
       try {
-        const city = vpnStatus.city || recommendation.city;
         const protocol = (
           ['wireguard', 'ikev2', 'udp', 'tcp', 'stealth', 'wstunnel'].includes(
             vpnStatus.protocol.toLowerCase()
@@ -492,6 +565,7 @@ export default function App() {
         const res = await window.windGuide.submitFeedback({
           carrierId: carrier.carrierId,
           city,
+          nickname: vpnStatus.nickname?.trim() || undefined,
           protocol,
           port,
           assignedIp: vpnStatus.assignedIp,
@@ -563,7 +637,7 @@ export default function App() {
     if (!window.windGuide) return;
     try {
       const res = await window.windGuide.exportHistory();
-      pushToast(res.ok ? 'success' : 'warn', res.messageFa);
+      pushToast(res.ok ? 'success' : res.messageFa === 'ذخیره‌سازی لغو شد.' ? 'info' : 'warn', res.messageFa);
     } catch (err) {
       pushToast('error', `خطا در خروجی گرفتن: ${(err as Error).message}`);
     }
@@ -576,7 +650,8 @@ export default function App() {
       if (res.ok && res.history) {
         setHistory(res.history);
       }
-      pushToast(res.ok ? 'success' : 'error', res.messageFa);
+      const isCancelled = !res.ok && res.messageFa === 'عملیات لغو شد.';
+      pushToast(res.ok ? 'success' : isCancelled ? 'info' : 'error', res.messageFa);
     } catch (err) {
       pushToast('error', `خطا در بازیابی تاریخچه: ${(err as Error).message}`);
     }
@@ -679,6 +754,8 @@ export default function App() {
     await window.windGuide.openExternalUrl(url);
   }, []);
 
+  const cliReady = vpnStatus.cliInstalled && vpnStatus.loggedIn && vpnStatus.issue === 'none';
+
   const navItems: Array<{
     id: NavTab;
     label: string;
@@ -722,6 +799,7 @@ export default function App() {
                   key={item.id}
                   id={`nav-tab-${item.id}`}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => setActiveTab(item.id)}
                   className={`relative inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-all duration-150 shrink-0 ${
                     active
@@ -779,6 +857,7 @@ export default function App() {
                   updater={updater}
                   detectingCarrier={detectingCarrier}
                   connectingAction={connectingAction}
+                  connectingCity={connectingCity}
                   probingTunnel={probingTunnel}
                   ipActionBusy={ipActionBusy}
                   onRedetectCarrier={() => void handleRedetectCarrier()}
@@ -797,6 +876,7 @@ export default function App() {
                   onOpenSettings={() => setActiveTab('settings')}
                   onOpenServers={() => setActiveTab('servers')}
                   onLaunchWindscribe={() => void handleLaunchWindscribe()}
+                  onRetryStatus={() => void handleRetryStatus()}
                   onOpenExternal={(url) => void handleOpenExternalUrl(url)}
                   onDownloadUpdate={() => void handleDownloadUpdate()}
                   onCancelUpdateDownload={() => void handleCancelUpdateDownload()}
@@ -810,7 +890,7 @@ export default function App() {
                   locations={locations}
                   history={history}
                   proLockedCities={proLockedCities}
-                  cliReady={vpnStatus.cliInstalled && vpnStatus.loggedIn && vpnStatus.issue === 'none'}
+                  cliReady={cliReady}
                   busy={connectingAction || Boolean(benchmark?.active)}
                   refreshingLocations={refreshingLocations}
                   onRefreshLocations={() => void handleRefreshLocations()}
@@ -824,7 +904,9 @@ export default function App() {
                 <RankingsTab
                   activeCarrierId={carrier.carrierId}
                   history={history}
+                  locations={locations.locations}
                   proLockedCities={proLockedCities}
+                  cliReady={cliReady}
                   busy={connectingAction || Boolean(benchmark?.active)}
                   onConnect={(city, proto, port, opts) => void handleConnect(city, proto, port, opts)}
                   onDeleteRecord={(id) => void handleDeleteRecord(id)}
@@ -922,9 +1004,11 @@ export default function App() {
                     ? benchmark.pausedCandidate.actualPort
                     : benchmark.pausedCandidate.port}
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5 font-mono-ltr text-right">
-                  {benchmark.pausedCandidate.probesPassed}/{benchmark.pausedCandidate.probesTotal} تست
-                  موفق
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  <span className="font-mono-ltr">
+                    {benchmark.pausedCandidate.probesPassed}/{benchmark.pausedCandidate.probesTotal}
+                  </span>{' '}
+                  تست موفق
                 </div>
               </div>
 
@@ -949,7 +1033,7 @@ export default function App() {
                       </span>
                     )}
                 </div>
-                <div className="flex items-center justify-end gap-1.5 text-[10px] mt-0.5">
+                <div className="flex items-center justify-start gap-1.5 text-[10px] mt-0.5">
                   {benchmark.pausedCandidate.throughputMbps !== null &&
                     benchmark.pausedCandidate.throughputMbps !== undefined && (
                       <span className="font-mono-ltr text-blue-600 dark:text-blue-400 font-semibold">
@@ -965,8 +1049,9 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2.5 pt-1">
+            <div className="flex items-center justify-start gap-2.5 pt-1">
               <button
+                ref={keepConnectedBtnRef}
                 id="btn-scan-keep-connected"
                 type="button"
                 onClick={() => void handleRespondBenchmark('stop')}

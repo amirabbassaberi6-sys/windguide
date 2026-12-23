@@ -42,8 +42,32 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   if (benchmarkActive) {
     dotColor = 'bg-amber-500 animate-pulse';
     statusSummary = 'در حال اسکن';
+  } else if (vpnStatus.issue === 'corrupted_install') {
+    dotColor = 'bg-rose-500';
+    statusSummary = 'نصب ناقص';
+  } else if (vpnStatus.issue === 'not_installed') {
+    dotColor = 'bg-rose-500';
+    statusSummary = 'نصب نیست';
+  } else if (vpnStatus.issue === 'updating') {
+    dotColor = 'bg-blue-500 animate-pulse';
+    statusSummary = 'در حال آپدیت';
+  } else if (vpnStatus.issue === 'app_not_running') {
+    dotColor = 'bg-amber-500';
+    statusSummary = 'Windscribe بسته';
+  } else if (vpnStatus.issue === 'not_logged_in') {
+    dotColor = 'bg-amber-500';
+    statusSummary = 'نیاز به ورود';
+  } else if (vpnStatus.issue === 'error') {
+    dotColor = 'bg-rose-500';
+    statusSummary = 'خطای CLI';
+  } else if (vpnStatus.state === 'disconnecting') {
+    dotColor = 'bg-amber-500 animate-pulse';
+    statusSummary = 'در حال قطع...';
   } else if (isConnected) {
-    dotColor = vpnStatus.unverifiedTunnel ? 'bg-amber-400' : 'bg-emerald-500';
+    dotColor =
+      vpnStatus.unverifiedTunnel || vpnStatus.networkDisruptionWarning
+        ? 'bg-amber-400'
+        : 'bg-emerald-500';
     statusSummary = vpnStatus.city ? `متصل • ${vpnStatus.city}` : 'متصل';
   } else if (vpnStatus.state === 'connecting') {
     dotColor = 'bg-amber-500 animate-pulse';
@@ -126,6 +150,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           type="button"
           onClick={onToggleTheme}
           title={theme === 'dark' ? 'حالت روشن' : 'حالت تیره'}
+          aria-label={theme === 'dark' ? 'تغییر به حالت روشن' : 'تغییر به حالت تیره'}
           className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors"
         >
           {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
@@ -136,6 +161,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           type="button"
           onClick={() => onWindowAction('tray')}
           title="کوچک کردن در نوار ساعت (Tray)"
+          aria-label="انتقال به نوار ساعت"
           className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors"
         >
           <ArrowDownToLine className="w-3.5 h-3.5" />
@@ -146,6 +172,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           type="button"
           onClick={() => onWindowAction('minimize')}
           title="کوچک کردن"
+          aria-label="کوچک کردن پنجره"
           className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:bg-white/[0.07] transition-colors"
         >
           <Minus className="w-3.5 h-3.5" />
@@ -156,6 +183,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           type="button"
           onClick={() => onWindowAction('maximize')}
           title="بزرگ‌نمایی"
+          aria-label="بزرگ‌نمایی پنجره"
           className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:bg-white/[0.07] transition-colors"
         >
           <Square className="w-3 h-3" />
@@ -166,6 +194,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           type="button"
           onClick={() => onWindowAction('close')}
           title="بستن"
+          aria-label="بستن پنجره"
           className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-rose-500 hover:text-white dark:text-slate-400 dark:hover:bg-rose-600 dark:hover:text-white transition-colors"
         >
           <X className="w-3.5 h-3.5" />

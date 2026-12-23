@@ -574,7 +574,7 @@ export class BenchmarkEngine {
   }
 
   public requestCancel(): void {
-    if (!this.running || !this.currentProgress) return;
+    if (!this.running) return;
     if (this.pauseResolver) {
       this.diagnostics.log({
         source: 'benchmark',
@@ -591,11 +591,13 @@ export class BenchmarkEngine {
       level: 'warn',
       title: 'درخواست توقف اسکن هوشمند توسط کاربر ثبت شد',
     });
-    this.emitProgress({
-      ...this.currentProgress,
-      cancelling: true,
-      phaseTextFa: 'در حال توقف اسکن و بازگردانی بهترین سرور یافت‌شده...',
-    });
+    if (this.currentProgress) {
+      this.emitProgress({
+        ...this.currentProgress,
+        cancelling: true,
+        phaseTextFa: 'در حال توقف اسکن و بازگردانی بهترین سرور یافت‌شده...',
+      });
+    }
   }
 
   /**
@@ -1077,6 +1079,8 @@ export class BenchmarkEngine {
         }
       };
 
+      let abortedByFatalIssue = false;
+
       for (let i = 0; i < candidates.length; i++) {
         const cand = candidates[i];
         progress.currentIndex = i;
@@ -1129,6 +1133,7 @@ export class BenchmarkEngine {
           preState.issue === 'updating' ||
           preState.issue === 'app_not_running'
         ) {
+          abortedByFatalIssue = true;
           cand.status = 'cancelled';
           cand.errorReason = preState.issueMessageFa;
           notes.push(preState.issueMessageFa);
@@ -1140,6 +1145,13 @@ export class BenchmarkEngine {
 
         if (this.cancelRequested) {
           cand.status = 'cancelled';
+          continue;
+        }
+
+        if (preState.issue === 'none' && preState.state !== 'disconnected') {
+          cand.status = 'failed';
+          cand.errorReason = 'قطع اتصال قبلی پیش از تست این لوکیشن کامل نشد.';
+          this.emitProgress(progress);
           continue;
         }
 
@@ -1161,6 +1173,7 @@ export class BenchmarkEngine {
           connectOutcome.status.issue === 'updating' ||
           connectOutcome.status.issue === 'app_not_running'
         ) {
+          abortedByFatalIssue = true;
           cand.status = 'cancelled';
           cand.errorReason = connectOutcome.status.issueMessageFa;
           notes.push(connectOutcome.status.issueMessageFa);
@@ -1239,16 +1252,28 @@ export class BenchmarkEngine {
           continue;
         }
 
-        // Detect silent Windscribe protocol/port auto-failover
+        // Detect silent Windscribe protocol/port auto-failover independently
         const actualProto = normalizeValidProtocol(connectOutcome.status.protocol);
-        const actualPort = connectOutcome.status.port;
-        if (actualProto && (actualProto !== cand.protocol || (actualPort && actualPort !== cand.port))) {
+        const actualPort =
+          typeof connectOutcome.status.port === 'number' &&
+          connectOutcome.status.port >= 1 &&
+          connectOutcome.status.port <= 65535
+            ? connectOutcome.status.port
+            : null;
+        if (actualProto && actualProto !== cand.protocol) {
           cand.actualProtocol = actualProto;
+        }
+        if (actualPort !== null && actualPort !== cand.port) {
           cand.actualPort = actualPort;
+        }
+        if (
+          (actualProto && actualProto !== cand.protocol) ||
+          (actualPort !== null && actualPort !== cand.port)
+        ) {
           this.diagnostics.log({
             source: 'benchmark',
             level: 'info',
-            title: `تغییر خودکار پروتکل توسط Windscribe: ${cand.protocol}:${cand.port} ← ${actualProto}:${actualPort ?? cand.port}`,
+            title: `تغییر خودکار پروتکل/پورت توسط Windscribe: ${cand.protocol}:${cand.port} ← ${actualProto ?? cand.protocol}:${actualPort ?? cand.port}`,
           });
         }
 
@@ -1303,7 +1328,7 @@ export class BenchmarkEngine {
         }
 
         const effectiveProto = actualProto ?? cand.protocol;
-        const effectivePort = actualPort && actualPort > 0 ? actualPort : cand.port;
+        const effectivePort = actualPort !== null ? actualPort : cand.port;
 
         if (!probe.ok) {
           cand.status = 'failed';
@@ -1319,14 +1344,13 @@ export class BenchmarkEngine {
             assignedIp: cand.assignedIp,
             connectTimeMs: cand.connectTimeMs,
           });
-          triggerAdaptiveProtocolPivot(cand.protocol, cand.city, i);
+          triggerAdaptiveProtocolPivot(effectiveProto, cand.city, i);
           this.notifyHistoryChanged();
           this.emitProgress(progress);
           continue;
         }
 
-        // Success!
-        protocolSucceeded.add(cand.protocol);
+        // Success! Attribute success strictly to the actual effective protocol.
         protocolSucceeded.add(effectiveProto);
 
         const updatedHistory = await this.storage.recordAttempt({
@@ -1357,6 +1381,16 @@ export class BenchmarkEngine {
 
         this.notifyHistoryChanged();
         this.notifyConfirmedConnect(cand, probe);
+
+        if (this.cancelRequested) {
+          for (let j = i + 1; j < candidates.length; j++) {
+            if (candidates[j].status === 'queued') {
+              candidates[j].status = 'cancelled';
+            }
+          }
+          this.emitProgress(progress);
+          break;
+        }
 
         const remainingQueuedCount = candidates
           .slice(i + 1)
@@ -1416,20 +1450,22 @@ export class BenchmarkEngine {
         }
       }
 
-      // Rank passed candidates by real-time composite qualityScore -> packet pass rate -> median RTT -> stabilityScore
+      // Rank passed candidates using a strict transitive weak ordering comparator
       const passed = candidates
         .filter((c) => c.status === 'passed')
         .sort((a, b) => {
           const qa = a.qualityScore ?? 0;
           const qb = b.qualityScore ?? 0;
-          if (Math.abs(qb - qa) >= 3) return qb - qa;
+          if (qb !== qa) return qb - qa;
           const rateA = a.probesTotal > 0 ? a.probesPassed / a.probesTotal : 0;
           const rateB = b.probesTotal > 0 ? b.probesPassed / b.probesTotal : 0;
-          if (Math.abs(rateB - rateA) > 0.01) return rateB - rateA;
+          if (rateB !== rateA) return rateB - rateA;
           const latA = a.avgLatencyMs ?? 9999;
           const latB = b.avgLatencyMs ?? 9999;
-          if (Math.abs(latA - latB) > 20) return latA - latB;
-          return (b.stabilityScore ?? 0) - (a.stabilityScore ?? 0);
+          if (latA !== latB) return latA - latB;
+          const stabDiff = (b.stabilityScore ?? 0) - (a.stabilityScore ?? 0);
+          if (stabDiff !== 0) return stabDiff;
+          return a.id.localeCompare(b.id);
         });
 
       let activeWinner: BenchmarkCandidateResult | null =
@@ -1456,11 +1492,15 @@ export class BenchmarkEngine {
             ? ` • ${preferredKeepCandidate.throughputMbps} Mbps`
             : '';
         progress.phaseTextFa = `متصل هستی به ${keepLabel} (${keepProto}:${keepPort}) با پینگ ${preferredKeepCandidate.avgLatencyMs}ms${speedBadge} — اسکن متوقف شد.`;
-      } else if (passed.length > 0) {
+      } else if (passed.length > 0 && !abortedByFatalIssue) {
         let connectedWinner: BenchmarkCandidateResult | null = null;
         const maxFallbackTries = Math.min(passed.length, 3);
 
         for (let idx = 0; idx < maxFallbackTries; idx++) {
+          if (this.cancelRequested) {
+            progress.phaseTextFa = 'اسکن متوقف شد؛ اتصال مجدد خودکار لغو گردید.';
+            break;
+          }
           const targetWinner = passed[idx];
           const winProto = normalizeValidProtocol(targetWinner.actualProtocol) ?? targetWinner.protocol;
           const winPort =
@@ -1497,18 +1537,41 @@ export class BenchmarkEngine {
             progress.phaseTextFa = preFinal.issueMessageFa;
             break;
           }
+          if (preFinal.issue === 'none' && preFinal.state !== 'disconnected') {
+            progress.phaseTextFa = 'قطع اتصال قبلی برای اتصال به برنده کامل نشد؛ می‌توانید از جدول زیر دستی متصل شوید.';
+            break;
+          }
+          if (this.cancelRequested) {
+            progress.phaseTextFa = 'اسکن متوقف شد؛ اتصال مجدد خودکار لغو گردید.';
+            break;
+          }
           const finalConnect = await this.cli.connect(targetWinner.connectTarget, winProto, winPort, {
             timeoutMs: connectTimeoutMs,
+            shouldCancel: () => this.cancelRequested,
           });
 
           if (finalConnect.ok) {
+            const actualFinalProto =
+              normalizeValidProtocol(finalConnect.status.protocol) ?? winProto;
+            const actualFinalPort =
+              typeof finalConnect.status.port === 'number' &&
+              finalConnect.status.port >= 1 &&
+              finalConnect.status.port <= 65535
+                ? finalConnect.status.port
+                : winPort;
+            if (actualFinalProto !== targetWinner.protocol) {
+              targetWinner.actualProtocol = actualFinalProto;
+            }
+            if (actualFinalPort !== targetWinner.port) {
+              targetWinner.actualPort = actualFinalPort;
+            }
             if (finalConnect.status.assignedIp) {
               targetWinner.assignedIp = finalConnect.status.assignedIp;
               await this.storage.recordRotatedIp(
                 carrierId,
                 targetWinner.city,
-                winProto,
-                winPort,
+                actualFinalProto,
+                actualFinalPort,
                 finalConnect.status.assignedIp
               );
               this.notifyHistoryChanged();
@@ -1518,7 +1581,12 @@ export class BenchmarkEngine {
               targetWinner.throughputMbps !== null && targetWinner.throughputMbps !== undefined
                 ? ` • ${targetWinner.throughputMbps} Mbps`
                 : '';
-            progress.phaseTextFa = `اسکن تکمیل شد — متصل به برنده: ${winLabel} (${winProto}:${winPort}) با پینگ ${targetWinner.avgLatencyMs}ms${speedBadge}`;
+            progress.phaseTextFa = `اسکن تکمیل شد — متصل به برنده: ${winLabel} (${actualFinalProto}:${actualFinalPort}) با پینگ ${targetWinner.avgLatencyMs}ms${speedBadge}`;
+            break;
+          }
+
+          if (finalConnect.cancelled || this.cancelRequested) {
+            progress.phaseTextFa = 'اسکن متوقف شد؛ اتصال مجدد خودکار لغو گردید.';
             break;
           }
 
@@ -1533,13 +1601,13 @@ export class BenchmarkEngine {
         if (connectedWinner) {
           activeWinner = connectedWinner;
           progress.winner = connectedWinner;
-        } else if (activeWinner) {
+        } else if (activeWinner && !this.cancelRequested) {
           const winLabel = activeWinner.nickname
             ? `${activeWinner.city} (${activeWinner.nickname})`
             : activeWinner.city;
           progress.phaseTextFa = `اسکن تکمیل شد؛ اتصال مجدد به ${winLabel} انجام نشد — می‌توانید از جدول زیر دستی متصل شوید.`;
         }
-      } else {
+      } else if (!abortedByFatalIssue) {
         await this.cli.ensureDisconnected(5000);
         progress.phaseTextFa = this.cancelRequested
           ? 'اسکن متوقف شد و سرور سالمی پیش از توقف ثبت نشده بود.'
@@ -1554,11 +1622,20 @@ export class BenchmarkEngine {
       progress.finishedAt = new Date().toISOString();
       this.emitProgress(progress);
 
+      const finalWinnerProto = activeWinner
+        ? normalizeValidProtocol(activeWinner.actualProtocol) ?? activeWinner.protocol
+        : null;
+      const finalWinnerPort = activeWinner
+        ? activeWinner.actualPort && activeWinner.actualPort > 0
+          ? activeWinner.actualPort
+          : activeWinner.port
+        : null;
+
       this.diagnostics.log({
         source: 'benchmark',
         level: activeWinner ? 'success' : 'warn',
         title: activeWinner
-          ? `پایان اسکن هوشمند — برنده: ${activeWinner.city} (${activeWinner.protocol}:${activeWinner.port}, ${activeWinner.avgLatencyMs}ms, کیفیت ${activeWinner.qualityScore ?? '—'}/100)`
+          ? `پایان اسکن هوشمند — برنده: ${activeWinner.city} (${finalWinnerProto}:${finalWinnerPort}, ${activeWinner.avgLatencyMs}ms, کیفیت ${activeWinner.qualityScore ?? '—'}/100)`
           : 'پایان اسکن هوشمند بدون سرور موفق',
       });
 
@@ -1570,6 +1647,17 @@ export class BenchmarkEngine {
         resolve('stop');
       }
       this.activeProbeAbort = null;
+      if (this.currentProgress?.active) {
+        this.emitProgress({
+          ...this.currentProgress,
+          active: false,
+          cancelling: false,
+          pausedForConfirmation: false,
+          pausedCandidate: null,
+          remainingCount: 0,
+          finishedAt: new Date().toISOString(),
+        });
+      }
       this.running = false;
       this.cancelRequested = false;
     }

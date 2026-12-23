@@ -395,6 +395,7 @@ export interface WindGuideApi {
   submitFeedback: (payload: {
     carrierId: CarrierId;
     city: string;
+    nickname?: string;
     protocol: WindscribeProtocol;
     port: number;
     assignedIp?: string;

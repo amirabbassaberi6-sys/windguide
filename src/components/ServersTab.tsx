@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Copy,
   Globe,
@@ -52,7 +52,7 @@ interface ServersTabProps {
   onCopyText: (text: string, label: string) => void;
 }
 
-const COUNTRY_TABS: Array<{ id: CountryFilterId; label: string; code?: string }> = [
+const BASE_COUNTRY_TABS: Array<{ id: CountryFilterId; label: string; code?: string }> = [
   { id: 'top5', label: '۵ کشور منتخب' },
   { id: 'us', label: 'آمریکا', code: 'US' },
   { id: 'de', label: 'آلمان', code: 'DE' },
@@ -90,39 +90,70 @@ export const ServersTab: React.FC<ServersTabProps> = ({
     [proLockedCities]
   );
 
-  // Index recorded IPs & best stats per city (across all carriers for IPs, active carrier for latency/score)
-  const cityMetrics = useMemo(() => {
-    const ipsByCity = new Map<string, Set<string>>();
-    const bestStatsByCity = new Map<
+  // Index recorded IPs & best stats per city::nickname (falling back to city::* only for nickname-less records)
+  const serverMetrics = useMemo(() => {
+    const ipsByKey = new Map<string, Set<string>>();
+    const bestStatsByKey = new Map<
       string,
       { avgLatencyMs: number | null; score: number; successCount: number }
     >();
 
-    for (const rec of history) {
-      const key = rec.city.toLowerCase();
-      if (!ipsByCity.has(key)) ipsByCity.set(key, new Set());
-      const ipSet = ipsByCity.get(key)!;
+    const addIps = (key: string, rec: ServerHistoryRecord) => {
+      if (!ipsByKey.has(key)) ipsByKey.set(key, new Set());
+      const ipSet = ipsByKey.get(key)!;
       if (rec.assignedIp) ipSet.add(rec.assignedIp);
       if (rec.seenIps) {
         for (const ip of rec.seenIps) {
           if (ip) ipSet.add(ip);
         }
       }
+    };
 
+    const addStat = (key: string, rec: ServerHistoryRecord) => {
       if (rec.carrierId === activeCarrierId && rec.successCount > 0) {
         const sc = computeStabilityScore(rec).total;
-        const prev = bestStatsByCity.get(key);
+        const prev = bestStatsByKey.get(key);
         if (!prev || sc > prev.score) {
-          bestStatsByCity.set(key, {
+          bestStatsByKey.set(key, {
             avgLatencyMs: rec.avgLatencyMs,
             score: sc,
             successCount: rec.successCount,
           });
         }
       }
+    };
+
+    for (const rec of history) {
+      const cityLower = rec.city.toLowerCase();
+      const nickLower = rec.nickname?.trim().toLowerCase();
+      const key = nickLower ? `${cityLower}::${nickLower}` : `${cityLower}::*`;
+      addIps(key, rec);
+      addStat(key, rec);
     }
 
-    return { ipsByCity, bestStatsByCity };
+    const getIpsForLoc = (loc: WindscribeLocation) => {
+      const cityLower = loc.city.toLowerCase();
+      const nickLower = loc.nickname?.trim().toLowerCase();
+      const out = new Set<string>();
+      if (loc.pinnedIp) out.add(loc.pinnedIp);
+      if (nickLower) {
+        ipsByKey.get(`${cityLower}::${nickLower}`)?.forEach((ip) => out.add(ip));
+      }
+      ipsByKey.get(`${cityLower}::*`)?.forEach((ip) => out.add(ip));
+      return Array.from(out);
+    };
+
+    const getStatsForLoc = (loc: WindscribeLocation) => {
+      const cityLower = loc.city.toLowerCase();
+      const nickLower = loc.nickname?.trim().toLowerCase();
+      if (nickLower) {
+        const exact = bestStatsByKey.get(`${cityLower}::${nickLower}`);
+        if (exact) return exact;
+      }
+      return bestStatsByKey.get(`${cityLower}::*`);
+    };
+
+    return { getIpsForLoc, getStatsForLoc };
   }, [history, activeCarrierId]);
 
   const countsByFilter = useMemo(() => {
@@ -143,26 +174,39 @@ export const ServersTab: React.FC<ServersTabProps> = ({
     return map;
   }, [locations.locations]);
 
+  const countryTabs = useMemo(() => {
+    if (countsByFilter.other > 0) {
+      return [...BASE_COUNTRY_TABS, { id: 'other' as CountryFilterId, label: 'سایر کشورها', code: 'INTL' }];
+    }
+    return BASE_COUNTRY_TABS;
+  }, [countsByFilter.other]);
+
+  useEffect(() => {
+    if (countryFilter === 'other' && countsByFilter.other === 0) {
+      setCountryFilter('top5');
+    }
+  }, [countryFilter, countsByFilter.other]);
+
   const filteredLocations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return locations.locations.filter((loc) => {
-      if (!matchesCountryFilter(loc.country, countryFilter)) return false;
+      // When searching, search across ALL countries (including "other") so nothing is hidden
+      if (!q && !matchesCountryFilter(loc.country, countryFilter)) return false;
       const isLockedOnAccount =
         lockedSet.has(loc.city.toLowerCase()) || lockedSet.has(loc.connectTarget.toLowerCase());
-      if (hideProLocked && (isLockedOnAccount || loc.isDisabled)) return false;
+      if (hideProLocked && (isLockedOnAccount || loc.isProOnly || loc.isDisabled)) return false;
 
       if (!q) return true;
-      const cityIps = Array.from(cityMetrics.ipsByCity.get(loc.city.toLowerCase()) ?? []);
+      const locIps = serverMetrics.getIpsForLoc(loc);
       return (
         loc.city.toLowerCase().includes(q) ||
         loc.nickname.toLowerCase().includes(q) ||
         loc.region.toLowerCase().includes(q) ||
         getCountryLabelFa(loc.country).includes(q) ||
-        (loc.pinnedIp ?? '').includes(q) ||
-        cityIps.some((ip) => ip.includes(q))
+        locIps.some((ip) => ip.includes(q))
       );
     });
-  }, [locations.locations, countryFilter, searchQuery, hideProLocked, lockedSet, cityMetrics]);
+  }, [locations.locations, countryFilter, searchQuery, hideProLocked, lockedSet, serverMetrics]);
 
   // Group filtered locations by Country (USA -> Germany -> Netherlands -> Japan -> UK -> Others)
   const groupedSections = useMemo(() => {
@@ -192,7 +236,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
   const availablePorts = DEFAULT_PROTOCOL_PORTS[selectedProto] ?? [443];
 
   const activeFilterLabel =
-    COUNTRY_TABS.find((t) => t.id === countryFilter)?.label ?? 'کشورهای منتخب';
+    countryTabs.find((t) => t.id === countryFilter)?.label ?? 'کشورهای منتخب';
 
   return (
     <div className="space-y-4 pb-8 animate-fade-slide">
@@ -247,7 +291,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
 
         {/* Country Filter Pills */}
         <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-slate-200/70 dark:border-white/[0.06]">
-          {COUNTRY_TABS.map((tab) => {
+          {countryTabs.map((tab) => {
             const active = countryFilter === tab.id;
             const count = countsByFilter[tab.id] ?? 0;
             return (
@@ -291,9 +335,10 @@ export const ServersTab: React.FC<ServersTabProps> = ({
             <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
+              aria-label="جستجوی شهر، دیتاسنتر یا آی‌پی"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="جستجوی شهر، دیتاسنتر یا آی‌پی..."
+              placeholder="جستجو در همه کشورها (شهر، دیتاسنتر یا آی‌پی)..."
               className="fluent-input w-full pr-9 pl-3 py-1.5 text-xs"
             />
           </div>
@@ -301,6 +346,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-slate-500 dark:text-slate-400">پروتکل اتصال:</span>
             <select
+              aria-label="پروتکل اتصال سرور"
               value={selectedProto}
               onChange={(e) => {
                 const nextP = e.target.value as WindscribeProtocol;
@@ -317,6 +363,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
             </select>
 
             <select
+              aria-label="پورت اتصال سرور"
               value={selectedPort}
               onChange={(e) => setSelectedPort(Number(e.target.value))}
               className="fluent-input py-1.5 px-2 text-xs font-mono-ltr w-20"
@@ -335,7 +382,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                 onChange={(e) => setHideProLocked(e.target.checked)}
                 className="rounded border-slate-300 accent-[#2563EB]"
               />
-              <span>مخفی کردن قفل‌شده‌ها</span>
+              <span>مخفی کردن Pro و قفل‌شده‌ها</span>
             </label>
           </div>
         </div>
@@ -364,6 +411,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                     </span>
                     <button
                       type="button"
+                      aria-label={`کپی آی‌پی ${st.ip}`}
                       onClick={() => onCopyText(st.ip, 'Static IP')}
                       className="text-slate-400 hover:text-blue-500"
                     >
@@ -416,17 +464,15 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                   </span>
                 </div>
 
-                {section.countryId !== 'other' && (
-                  <button
-                    type="button"
-                    disabled={!cliReady || busy}
-                    onClick={() => onScanCountry('deep', section.countryId)}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline dark:text-blue-400 disabled:opacity-40"
-                  >
-                    <Radar className="w-3 h-3" />
-                    <span>اسکن سرورهای {section.labelFa}</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={!cliReady || busy}
+                  onClick={() => onScanCountry('deep', section.countryId)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline dark:text-blue-400 disabled:opacity-40"
+                >
+                  <Radar className="w-3 h-3" />
+                  <span>اسکن سرورهای {section.labelFa}</span>
+                </button>
               </div>
 
               <div className="divide-y divide-slate-200/70 dark:divide-[#1F2937]/80">
@@ -434,13 +480,8 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                   const isLockedOnAccount =
                     lockedSet.has(loc.city.toLowerCase()) ||
                     lockedSet.has(loc.connectTarget.toLowerCase());
-                  const stats = cityMetrics.bestStatsByCity.get(loc.city.toLowerCase());
-                  const recordedIps = Array.from(
-                    new Set([
-                      ...(loc.pinnedIp ? [loc.pinnedIp] : []),
-                      ...(cityMetrics.ipsByCity.get(loc.city.toLowerCase()) ?? []),
-                    ])
-                  );
+                  const stats = serverMetrics.getStatsForLoc(loc);
+                  const recordedIps = serverMetrics.getIpsForLoc(loc);
 
                   return (
                     <div
@@ -501,8 +542,8 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                                   title="کلیک برای کپی آی‌پی"
                                   className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono-ltr text-[10px] transition-colors ${
                                     loc.pinnedIp === ip
-                                      ? 'border-amber-400/50 bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-300'
-                                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-blue-400 dark:border-[#1F2937] dark:bg-[#0B1120] dark:text-slate-300'
+                                      ? 'border-amber-400/50 bg-amber-50 text-amber-800 hover:border-amber-500 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:border-amber-400'
+                                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-blue-400 dark:border-[#1F2937] dark:bg-[#0B1120] dark:text-slate-300 dark:hover:border-blue-400'
                                   }`}
                                 >
                                   {loc.pinnedIp === ip && <Star className="w-2.5 h-2.5 fill-current" />}
@@ -545,7 +586,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                               nickname: loc.nickname,
                             })
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-[#273449] bg-white dark:bg-[#162033] hover:bg-[#2563EB] hover:text-white hover:border-[#2563EB] px-3 py-1.5 text-xs font-semibold disabled:opacity-40 transition-colors"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-[#273449] bg-white dark:bg-[#162033] hover:bg-[#2563EB] hover:text-white hover:border-[#2563EB] dark:hover:bg-[#2563EB] dark:hover:border-[#2563EB] dark:hover:text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                         >
                           <Play className="w-3 h-3" />
                           <span>اتصال</span>
