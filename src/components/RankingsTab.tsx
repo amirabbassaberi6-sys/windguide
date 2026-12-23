@@ -120,10 +120,10 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                   setUserPickedFilter(true);
                   setFilterCarrier(cid);
                 }}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-all flex items-center gap-1.5 ${
                   active
-                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300 dark:bg-[#0B1120] dark:text-slate-300 dark:border-[#1F2937]'
+                    ? 'bg-[#2563EB] text-white shadow-sm'
+                    : 'bg-slate-100/80 text-slate-700 hover:bg-slate-200/70 dark:bg-white/[0.05] dark:text-slate-300 dark:hover:bg-white/[0.1]'
                 }`}
               >
                 <span>{CARRIER_PRESETS[cid].shortLabel}</span>
@@ -131,7 +131,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                   className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-ltr ${
                     active
                       ? 'bg-white/20 text-white'
-                      : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-400'
+                      : 'bg-white/80 text-slate-500 dark:bg-white/[0.08] dark:text-slate-400'
                   }`}
                 >
                   {countsByCarrier[cid] ?? 0}
@@ -145,10 +145,10 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
               setUserPickedFilter(true);
               setFilterCarrier('all');
             }}
-            className={`rounded-lg px-3 py-1.5 text-xs font-medium border transition-all flex items-center gap-1.5 ${
+            className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-all flex items-center gap-1.5 ${
               filterCarrier === 'all'
-                ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300 dark:bg-[#0B1120] dark:text-slate-300 dark:border-[#1F2937]'
+                ? 'bg-[#2563EB] text-white shadow-sm'
+                : 'bg-slate-100/80 text-slate-700 hover:bg-slate-200/70 dark:bg-white/[0.05] dark:text-slate-300 dark:hover:bg-white/[0.1]'
             }`}
           >
             <span>همه</span>
@@ -156,7 +156,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
               className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-ltr ${
                 filterCarrier === 'all'
                   ? 'bg-white/20 text-white'
-                  : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-400'
+                  : 'bg-white/80 text-slate-500 dark:bg-white/[0.08] dark:text-slate-400'
               }`}
             >
               {countsByCarrier.all}

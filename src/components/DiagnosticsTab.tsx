@@ -81,10 +81,10 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
                 key={src}
                 type="button"
                 onClick={() => setSourceFilter(src)}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-medium border transition-colors ${
+                className={`rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
                   active
-                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300 dark:bg-[#0B1120] dark:text-slate-300 dark:border-[#1F2937]'
+                    ? 'bg-[#2563EB] text-white shadow-sm'
+                    : 'bg-slate-100/80 text-slate-700 hover:bg-slate-200/70 dark:bg-white/[0.05] dark:text-slate-300 dark:hover:bg-white/[0.1]'
                 }`}
               >
                 {SOURCE_LABELS[src]}
@@ -101,7 +101,7 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="جستجو در لاگ‌ها..."
-              className="fluent-input w-full pr-8 py-1.5 text-xs"
+              className="fluent-input w-full pr-9 pl-3 py-1.5 text-xs"
             />
           </div>
 

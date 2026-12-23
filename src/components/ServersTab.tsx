@@ -203,23 +203,22 @@ export const ServersTab: React.FC<ServersTabProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <span>مرورگر کامل سرورها، دیتاسنترها و آی‌پی‌ها</span>
+                <span>سرورها و آی‌پی‌ها</span>
               </h2>
               <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
                   locations.supported
                     ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
                     : 'bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300'
                 }`}
               >
                 {locations.supported
-                  ? `زنده از Windscribe CLI • ${locations.locations.length} دیتاسنتر در ${locations.cities.length} شهر`
-                  : `کاتالوگ پایه ۵ کشور (${locations.locations.length} دیتاسنتر)`}
+                  ? `${locations.locations.length} سرور در ${locations.cities.length} شهر`
+                  : `${locations.locations.length} سرور پایه`}
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-              هر دیتاسنتر (Nickname) رنج IP مجزا دارد. با اتصال یا «تعویض آی‌پی»، آی‌پی‌های واقعی دریافت‌شده
-              در همین صفحه ذخیره می‌شوند.
+              کشور دلخواهتان را انتخاب کنید و با یک کلیک وصل شوید یا همه سرورهایش را اسکن کنید.
             </p>
           </div>
 
@@ -228,26 +227,26 @@ export const ServersTab: React.FC<ServersTabProps> = ({
               type="button"
               disabled={refreshingLocations || busy}
               onClick={onRefreshLocations}
-              className="fluent-btn-secondary py-1.5 px-3 text-xs"
+              className="fluent-btn-secondary rounded-full py-1.5 px-3.5 text-xs"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshingLocations ? 'animate-spin' : ''}`} />
-              <span>بروزرسانی لیست از Windscribe</span>
+              <span>بروزرسانی لیست</span>
             </button>
 
             <button
               type="button"
               disabled={!cliReady || busy}
               onClick={() => onScanCountry('deep', countryFilter)}
-              className="fluent-btn-primary py-1.5 px-3.5 text-xs"
+              className="fluent-btn-primary rounded-full py-1.5 px-4 text-xs"
             >
               <Radar className="w-3.5 h-3.5" />
-              <span>اسکن عمیق همه لوکیشن‌های {activeFilterLabel}</span>
+              <span>اسکن عمیق همه {activeFilterLabel}</span>
             </button>
           </div>
         </div>
 
         {/* Country Filter Pills */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/80 dark:border-[#1F2937]">
+        <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-slate-200/70 dark:border-white/[0.06]">
           {COUNTRY_TABS.map((tab) => {
             const active = countryFilter === tab.id;
             const count = countsByFilter[tab.id] ?? 0;
@@ -256,10 +255,10 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setCountryFilter(tab.id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-all flex items-center gap-1.5 ${
                   active
-                    ? 'bg-[#2563EB] text-white border-[#2563EB] shadow-sm'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300 dark:bg-[#0B1120] dark:text-slate-300 dark:border-[#1F2937] dark:hover:border-slate-600'
+                    ? 'bg-[#2563EB] text-white shadow-sm'
+                    : 'bg-slate-100/80 text-slate-700 hover:bg-slate-200/70 dark:bg-white/[0.05] dark:text-slate-300 dark:hover:bg-white/[0.1]'
                 }`}
               >
                 {tab.code && (
@@ -276,7 +275,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                   className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-ltr ${
                     active
                       ? 'bg-white/20 text-white'
-                      : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-400'
+                      : 'bg-white/80 text-slate-500 dark:bg-white/[0.08] dark:text-slate-400'
                   }`}
                 >
                   {count}
@@ -294,8 +293,8 @@ export const ServersTab: React.FC<ServersTabProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="جستجوی شهر، نام دیتاسنتر (مثلاً New York، Frankfurt، Tokyo، Canal) یا آی‌پی..."
-              className="fluent-input w-full pr-9 py-1.5 text-xs"
+              placeholder="جستجوی شهر، دیتاسنتر یا آی‌پی..."
+              className="fluent-input w-full pr-9 pl-3 py-1.5 text-xs"
             />
           </div>
 

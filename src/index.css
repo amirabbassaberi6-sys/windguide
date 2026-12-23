@@ -11,6 +11,7 @@
     padding: 0;
     font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif;
     user-select: none;
+    -webkit-font-smoothing: antialiased;
   }
 
   /* Allow selecting text inside logs, IPs, and form inputs */
@@ -37,42 +38,44 @@
   -webkit-app-region: no-drag;
 }
 
-/* Windows 11 Fluent surface tokens */
-.fluent-card {
-  @apply rounded-xl border transition-colors duration-150;
-  @apply bg-white border-slate-200/90 shadow-fluent-light;
-  @apply dark:bg-[#111827]/95 dark:border-[#1F2937] dark:shadow-fluent;
+@layer components {
+  /* Soft, airy minimalist surface system */
+  .fluent-card {
+    @apply rounded-2xl border transition-all duration-200;
+    @apply bg-white/95 border-slate-200/70 shadow-fluent-light;
+    @apply dark:bg-[#111827]/90 dark:border-white/[0.06] dark:shadow-fluent;
+  }
+
+  .fluent-subcard {
+    @apply rounded-xl border transition-colors duration-150;
+    @apply bg-slate-50/90 border-slate-200/60;
+    @apply dark:bg-[#0A0F1A]/70 dark:border-white/[0.06];
+  }
+
+  .fluent-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold;
+    @apply bg-[#2563EB] text-white hover:bg-[#1D4ED8] active:scale-[0.97] shadow-sm;
+    @apply disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-150;
+  }
+
+  .fluent-btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-3.5 py-2 text-sm font-medium border;
+    @apply bg-white text-slate-700 border-slate-200/90 hover:bg-slate-50 hover:border-slate-300 active:scale-[0.98];
+    @apply dark:bg-[#162033]/90 dark:text-slate-200 dark:border-white/[0.08] dark:hover:bg-[#1E293B];
+    @apply disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-150;
+  }
+
+  .fluent-input {
+    @apply rounded-xl border px-3 py-2 text-sm outline-none transition-all duration-150;
+    @apply bg-white border-slate-200/90 text-slate-900 placeholder:text-slate-400 focus:border-[#2563EB] focus:ring-2 focus:ring-blue-500/15;
+    @apply dark:bg-[#0A0F1A] dark:border-white/[0.09] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-[#3B82F6];
+  }
 }
 
-.fluent-subcard {
-  @apply rounded-lg border transition-colors duration-150;
-  @apply bg-slate-50/90 border-slate-200/80;
-  @apply dark:bg-[#0B1120]/75 dark:border-[#1F2937];
-}
-
-.fluent-btn-primary {
-  @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold;
-  @apply bg-[#2563EB] text-white hover:bg-[#1D4ED8] active:scale-[0.99];
-  @apply disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-150;
-}
-
-.fluent-btn-secondary {
-  @apply inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium border;
-  @apply bg-white text-slate-700 border-slate-300 hover:bg-slate-50;
-  @apply dark:bg-[#162033] dark:text-slate-200 dark:border-[#273449] dark:hover:bg-[#1E293B];
-  @apply disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-150;
-}
-
-.fluent-input {
-  @apply rounded-lg border px-3 py-2 text-sm outline-none transition-colors;
-  @apply bg-white border-slate-300 text-slate-900 placeholder:text-slate-400 focus:border-[#2563EB] focus:ring-2 focus:ring-blue-500/20;
-  @apply dark:bg-[#0B1120] dark:border-[#273449] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-[#3B82F6];
-}
-
-/* Custom subtle Windows 11 scrollbars */
+/* Custom subtle scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -80,18 +83,18 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.28);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.55);
+  background: rgba(148, 163, 184, 0.5);
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(71, 85, 105, 0.55);
+  background: rgba(148, 163, 184, 0.22);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.8);
+  background: rgba(148, 163, 184, 0.42);
 }

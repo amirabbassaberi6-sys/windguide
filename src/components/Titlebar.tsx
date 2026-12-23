@@ -37,11 +37,11 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     vpnStatus.state === 'connected' || vpnStatus.state === 'connected_unverified';
   const carrierLabel = CARRIER_PRESETS[carrier.carrierId]?.shortLabel ?? 'سایر';
 
-  let dotColor = 'bg-slate-400';
-  let statusSummary = 'قطع';
+  let dotColor = 'bg-slate-400/80';
+  let statusSummary = 'آماده';
   if (benchmarkActive) {
     dotColor = 'bg-amber-500 animate-pulse';
-    statusSummary = 'در حال اسکن هوشمند';
+    statusSummary = 'در حال اسکن';
   } else if (isConnected) {
     dotColor = vpnStatus.unverifiedTunnel ? 'bg-amber-400' : 'bg-emerald-500';
     statusSummary = vpnStatus.city ? `متصل • ${vpnStatus.city}` : 'متصل';
@@ -56,55 +56,50 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     updater.phase === 'downloaded';
 
   return (
-    <header className="titlebar-drag h-11 shrink-0 flex items-center justify-between px-3 border-b bg-white/95 border-slate-200 dark:bg-[#080D19]/95 dark:border-[#1F2937]">
-      {/* Brand & Live Mini Indicator (Start / Right side in RTL) */}
+    <header className="titlebar-drag h-11 shrink-0 flex items-center justify-between px-4 bg-[#F6F8FB]/90 dark:bg-[#0A0F1A]/90 backdrop-blur-md">
+      {/* Minimal Brand & Quiet Status Pill (Right side in RTL) */}
       <div className="flex items-center gap-3">
         <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded-md bg-[#2563EB] flex items-center justify-center shadow-sm">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-[#3B82F6] to-[#1D4ED8] flex items-center justify-center shadow-sm">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
                 d="M12 2.5L20 6V12.2C20 17.1 16.6 21 12 22C7.4 21 4 17.1 4 12.2V6L12 2.5Z"
-                fill="#0B1120"
-                fillOpacity="0.92"
+                fill="#FFFFFF"
+                fillOpacity="0.16"
               />
               <path
                 d="M7.5 10L9.8 16L12 11.2L14.2 16L16.5 10"
-                stroke="#60A5FA"
-                strokeWidth="2.1"
+                stroke="#FFFFFF"
+                strokeWidth="2.3"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
             </svg>
           </div>
-          <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
+          <span className="text-[13px] font-bold tracking-tight text-slate-900 dark:text-slate-100">
             WindGuide
-          </span>
-          <span className="font-mono-ltr text-[10px] text-slate-400 dark:text-slate-500">
-            v{updater.currentVersion}
           </span>
         </div>
 
-        <span className="h-4 w-px bg-slate-200 dark:bg-[#1F2937]" />
-
-        <div className="hidden sm:flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
-          <span className={`w-2 h-2 rounded-full ${dotColor}`} />
-          <span className="font-medium text-slate-700 dark:text-slate-300">{carrierLabel}</span>
-          <span className="text-slate-400 dark:text-slate-600">•</span>
-          <span>{statusSummary}</span>
+        <div className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-white/80 dark:bg-white/[0.05] border border-slate-200/60 dark:border-white/[0.06] px-2.5 py-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+          <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+          <span className="font-medium">{carrierLabel}</span>
+          <span className="opacity-40">·</span>
+          <span className="text-slate-500 dark:text-slate-400">{statusSummary}</span>
         </div>
       </div>
 
-      {/* Controls (End / Left side in RTL) */}
+      {/* Clean Window & Utility Controls (Left side in RTL) */}
       <div className="titlebar-no-drag flex items-center gap-1">
         {hasUpdateBadge && updater.updateInfo && (
           <button
             id="btn-titlebar-update"
             type="button"
             onClick={onOpenUpdates}
-            className={`h-7 px-2.5 ml-1 rounded-md inline-flex items-center gap-1.5 text-[11px] font-semibold transition-colors ${
+            className={`h-7 px-2.5 ml-1 rounded-full inline-flex items-center gap-1.5 text-[11px] font-semibold transition-all ${
               updater.phase === 'downloaded'
-                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                : 'bg-blue-600/15 hover:bg-blue-600/25 text-blue-600 dark:text-blue-300 border border-blue-500/30'
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm'
+                : 'bg-blue-600/10 hover:bg-blue-600/20 text-blue-600 dark:text-blue-300'
             }`}
           >
             {updater.phase === 'downloaded' ? (
@@ -120,7 +115,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             ) : (
               <>
                 <Download className="w-3 h-3" />
-                <span>آپدیت v{updater.updateInfo.version}</span>
+                <span>نسخه جدید {updater.updateInfo.version}</span>
               </>
             )}
           </button>
@@ -130,31 +125,28 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           id="btn-toggle-theme"
           type="button"
           onClick={onToggleTheme}
-          title={theme === 'dark' ? 'تغییر به حالت روشن' : 'تغییر به حالت تیره'}
-          className="h-7 w-8 rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-[#1F2937] transition-colors"
+          title={theme === 'dark' ? 'حالت روشن' : 'حالت تیره'}
+          className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors"
         >
-          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
         </button>
 
         <button
           id="btn-minimize-tray"
           type="button"
           onClick={() => onWindowAction('tray')}
-          title="انتقال به System Tray"
-          className="h-7 px-2 rounded-md flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-[#1F2937] transition-colors"
+          title="کوچک کردن در نوار ساعت (Tray)"
+          className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors"
         >
           <ArrowDownToLine className="w-3.5 h-3.5" />
-          <span className="hidden md:inline">Tray</span>
         </button>
-
-        <span className="h-4 w-px mx-1 bg-slate-200 dark:bg-[#1F2937]" />
 
         <button
           id="btn-win-minimize"
           type="button"
           onClick={() => onWindowAction('minimize')}
           title="کوچک کردن"
-          className="h-7 w-8 rounded-md flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#1F2937] transition-colors"
+          className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:bg-white/[0.07] transition-colors"
         >
           <Minus className="w-3.5 h-3.5" />
         </button>
@@ -163,8 +155,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           id="btn-win-maximize"
           type="button"
           onClick={() => onWindowAction('maximize')}
-          title="بزرگ‌نمایی / بازگردانی"
-          className="h-7 w-8 rounded-md flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#1F2937] transition-colors"
+          title="بزرگ‌نمایی"
+          className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:bg-white/[0.07] transition-colors"
         >
           <Square className="w-3 h-3" />
         </button>
@@ -174,9 +166,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           type="button"
           onClick={() => onWindowAction('close')}
           title="بستن"
-          className="h-7 w-8 rounded-md flex items-center justify-center text-slate-500 hover:bg-rose-500 hover:text-white dark:text-slate-400 dark:hover:bg-rose-600 dark:hover:text-white transition-colors"
+          className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-rose-500 hover:text-white dark:text-slate-400 dark:hover:bg-rose-600 dark:hover:text-white transition-colors"
         >
-          <X className="w-4 h-4" />
+          <X className="w-3.5 h-3.5" />
         </button>
       </div>
     </header>
