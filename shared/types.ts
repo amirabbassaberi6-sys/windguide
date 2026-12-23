@@ -1,5 +1,7 @@
 export type CarrierId = 'hamrah_aval' | 'samantel' | 'irancell' | 'rightel' | 'other';
 
+export type CountryFilterId = 'all' | 'top5' | 'us' | 'de' | 'nl' | 'jp' | 'uk' | 'other';
+
 export type WindscribeProtocol = 'wireguard' | 'ikev2' | 'udp' | 'tcp' | 'stealth' | 'wstunnel';
 
 export interface ProtocolPort {
@@ -83,17 +85,41 @@ export interface WindscribeStatus {
 }
 
 export interface WindscribeLocation {
+  id: string;
   region: string;
   city: string;
   nickname: string;
+  /** Exact argument passed to `windscribe-cli connect -n <connectTarget>` (nickname for live datacenters, city for fallback) */
+  connectTarget: string;
+  country: Exclude<CountryFilterId, 'all' | 'top5'>;
   isProOnly: boolean;
+  isDisabled: boolean;
+  is10Gbps: boolean;
+  pinnedIp?: string;
+  rawLine: string;
+}
+
+export interface WindscribeStaticIp {
+  city: string;
+  ip: string;
+  country: Exclude<CountryFilterId, 'all' | 'top5'>;
+  rawLine: string;
+}
+
+export interface WindscribeFavoriteLocation {
+  city: string;
+  nickname: string;
+  pinnedIp: string;
   rawLine: string;
 }
 
 export interface LocationsResult {
   locations: WindscribeLocation[];
   cities: string[];
+  staticIps: WindscribeStaticIp[];
+  favorites: WindscribeFavoriteLocation[];
   supported: boolean;
+  isFallbackCatalog: boolean;
   warningMessageFa?: string;
   fetchedAt: string;
 }
@@ -114,9 +140,13 @@ export interface ServerHistoryRecord {
   id: string;
   carrierId: CarrierId;
   city: string;
+  nickname?: string;
+  country?: Exclude<CountryFilterId, 'all' | 'top5'>;
   protocol: WindscribeProtocol;
   port: number;
   assignedIp: string;
+  /** All distinct real VPN IPs ever obtained on this server/carrier via connect, scan, or ip rotate */
+  seenIps?: string[];
   avgLatencyMs: number | null;
   connectTimeMs: number | null;
   successCount: number;
@@ -140,6 +170,7 @@ export interface StabilityScoreBreakdown {
 export interface ScoredRecommendation {
   carrierId: CarrierId;
   city: string;
+  nickname?: string;
   protocol: WindscribeProtocol;
   port: number;
   assignedIp: string;
@@ -166,6 +197,9 @@ export type BenchmarkCandidateStatus =
 export interface BenchmarkCandidateResult {
   id: string;
   city: string;
+  nickname?: string;
+  connectTarget: string;
+  country: Exclude<CountryFilterId, 'all' | 'top5'>;
   protocol: WindscribeProtocol;
   port: number;
   status: BenchmarkCandidateStatus;
@@ -183,6 +217,7 @@ export interface BenchmarkProgress {
   active: boolean;
   cancelling: boolean;
   mode: BenchmarkMode;
+  countryScope: CountryFilterId;
   carrierId: CarrierId;
   currentIndex: number;
   total: number;
@@ -268,12 +303,17 @@ export interface WindGuideApi {
   getStatus: () => Promise<WindscribeStatus>;
   getLocations: (force?: boolean) => Promise<LocationsResult>;
   getPorts: (protocol: WindscribeProtocol) => Promise<number[]>;
-  connect: (city: string, protocol: WindscribeProtocol, port: number) => Promise<ConnectResult>;
+  connect: (
+    city: string,
+    protocol: WindscribeProtocol,
+    port: number,
+    options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
+  ) => Promise<ConnectResult>;
   disconnect: () => Promise<WindscribeStatus>;
   rotateIp: () => Promise<IpActionResult>;
   favoriteIp: () => Promise<IpActionResult>;
   probeTunnel: () => Promise<TunnelProbeResult>;
-  startBenchmark: (mode: BenchmarkMode) => Promise<BenchmarkProgress>;
+  startBenchmark: (mode: BenchmarkMode, countryScope?: CountryFilterId) => Promise<BenchmarkProgress>;
   cancelBenchmark: () => Promise<void>;
   submitFeedback: (payload: {
     carrierId: CarrierId;

@@ -241,7 +241,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                       </td>
                       <td className="px-3 py-3">
                         {rec.assignedIp ? (
-                          <div className="inline-flex items-center gap-1.5">
+                          <div className="inline-flex items-center gap-1.5 flex-wrap">
                             <span className="font-mono-ltr text-slate-700 dark:text-slate-300">
                               {rec.assignedIp}
                             </span>
@@ -253,6 +253,14 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                             >
                               <Copy className="w-3 h-3" />
                             </button>
+                            {rec.seenIps && rec.seenIps.length > 1 && (
+                              <span
+                                title={`همه آی‌پی‌های ثبت‌شده: ${rec.seenIps.join(', ')}`}
+                                className="rounded bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 px-1 py-0.2 font-mono-ltr text-[10px]"
+                              >
+                                +{rec.seenIps.length - 1} IP
+                              </span>
+                            )}
                           </div>
                         ) : (
                           <span className="text-slate-400">—</span>

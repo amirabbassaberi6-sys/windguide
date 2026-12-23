@@ -5,6 +5,7 @@ import type {
   BenchmarkProgress,
   CarrierDetectionResult,
   CarrierId,
+  CountryFilterId,
   DiagnosticLogEntry,
   ScoredRecommendation,
   ServerHistoryRecord,
@@ -30,13 +31,18 @@ const windGuideApi: WindGuideApi = {
   getStatus: () => ipcRenderer.invoke('vpn:status'),
   getLocations: (force?: boolean) => ipcRenderer.invoke('vpn:locations', Boolean(force)),
   getPorts: (protocol: WindscribeProtocol) => ipcRenderer.invoke('vpn:ports', protocol),
-  connect: (city: string, protocol: WindscribeProtocol, port: number) =>
-    ipcRenderer.invoke('vpn:connect', { city, protocol, port }),
+  connect: (
+    city: string,
+    protocol: WindscribeProtocol,
+    port: number,
+    options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
+  ) => ipcRenderer.invoke('vpn:connect', { city, protocol, port, ...options }),
   disconnect: () => ipcRenderer.invoke('vpn:disconnect'),
   rotateIp: () => ipcRenderer.invoke('vpn:ip-rotate'),
   favoriteIp: () => ipcRenderer.invoke('vpn:ip-fav'),
   probeTunnel: () => ipcRenderer.invoke('vpn:probe-tunnel'),
-  startBenchmark: (mode: BenchmarkMode) => ipcRenderer.invoke('benchmark:start', mode),
+  startBenchmark: (mode: BenchmarkMode, countryScope?: CountryFilterId) =>
+    ipcRenderer.invoke('benchmark:start', { mode, countryScope: countryScope ?? 'all' }),
   cancelBenchmark: () => ipcRenderer.invoke('benchmark:cancel'),
   submitFeedback: (payload) => ipcRenderer.invoke('history:feedback', payload),
   getRecommendation: (carrierId?: CarrierId) =>

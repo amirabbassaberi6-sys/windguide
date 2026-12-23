@@ -4,11 +4,16 @@ import path from 'path';
 import { CARRIER_PRESETS } from '../shared/presets';
 import { getBestRecommendationForCarrier } from '../shared/scoring';
 import {
+  classifyLocationCountry,
+  getFallbackWindscribeLocations,
+} from '../shared/serverCatalog';
+import {
   AppSettings,
   BenchmarkMode,
   BootstrapPayload,
   CarrierId,
   ConnectResult,
+  CountryFilterId,
   TunnelProbeResult,
   WindscribeProtocol,
   WindscribeStatus,
@@ -164,10 +169,13 @@ function updateTrayDisplay(): void {
 async function performQuickConnect(
   city: string,
   protocol: WindscribeProtocol,
-  port: number
+  port: number,
+  options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
 ): Promise<ConnectResult> {
   const settings = storage.getSettings();
   const carrierId = carrierDetector.getCurrent().carrierId;
+  const target = (options?.connectTarget || city).trim();
+  const country = classifyLocationCountry('', city);
 
   // Ensure clean disconnected pre-state if already connected to another server
   const beforeStatus = await cliService.getStatus({ quietLog: true });
@@ -179,12 +187,13 @@ async function performQuickConnect(
     await cliService.disconnect(5000);
   }
 
-  const outcome = await cliService.connect(city, protocol, port, {
+  const outcome = await cliService.connect(target, protocol, port, {
     timeoutMs: Math.max(settings.scanConnectTimeoutSec * 1000, 14_000),
+    isStatic: options?.isStatic,
   });
 
   if (outcome.proLocked) {
-    await storage.markCityProLocked(city);
+    await storage.markCityProLocked(target);
     broadcastHistoryAndRecommendation();
     sendToRenderer('event:status-updated', outcome.status);
     updateTrayDisplay();
@@ -201,6 +210,8 @@ async function performQuickConnect(
     await storage.recordAttempt({
       carrierId,
       city,
+      nickname: options?.nickname,
+      country,
       protocol,
       port,
       success: false,
@@ -228,7 +239,9 @@ async function performQuickConnect(
 
   await storage.recordAttempt({
     carrierId,
-    city,
+    city: freshStatus.city || city,
+    nickname: options?.nickname || freshStatus.nickname || undefined,
+    country,
     protocol,
     port,
     success: probe.ok,
@@ -347,14 +360,18 @@ function startStatusPolling(): void {
 function registerIpcHandlers(): void {
   ipcMain.handle('app:bootstrap', async (): Promise<BootstrapPayload> => {
     const vpnStatus = await cliService.getStatus({ quietLog: false });
+    const fallbackLocations = getFallbackWindscribeLocations();
     const [carrier, locations] = await Promise.all([
       carrierDetector.detect({ force: false, reason: 'launch' }),
       vpnStatus.cliInstalled && vpnStatus.loggedIn
         ? cliService.getLocations(false)
         : Promise.resolve({
-            locations: [],
-            cities: [],
+            locations: fallbackLocations,
+            cities: Array.from(new Set(fallbackLocations.map((l) => l.city))),
+            staticIps: [],
+            favorites: [],
             supported: false,
+            isFallbackCatalog: true,
             fetchedAt: new Date().toISOString(),
           }),
     ]);
@@ -408,8 +425,22 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'vpn:connect',
-    async (_e, payload: { city: string; protocol: WindscribeProtocol; port: number }) => {
-      return performQuickConnect(payload.city, payload.protocol, payload.port);
+    async (
+      _e,
+      payload: {
+        city: string;
+        protocol: WindscribeProtocol;
+        port: number;
+        connectTarget?: string;
+        nickname?: string;
+        isStatic?: boolean;
+      }
+    ) => {
+      return performQuickConnect(payload.city, payload.protocol, payload.port, {
+        connectTarget: payload.connectTarget,
+        nickname: payload.nickname,
+        isStatic: payload.isStatic,
+      });
     }
   );
 
@@ -424,6 +455,16 @@ function registerIpcHandlers(): void {
   ipcMain.handle('vpn:ip-rotate', async () => {
     const res = await cliService.rotateIp();
     const status = await cliService.getStatus({ quietLog: true });
+    if (res.status === 'ok' && status.assignedIp && status.city && status.protocol && status.port) {
+      await storage.recordRotatedIp(
+        carrierDetector.getCurrent().carrierId,
+        status.city,
+        status.protocol as WindscribeProtocol,
+        status.port,
+        status.assignedIp
+      );
+      broadcastHistoryAndRecommendation();
+    }
     sendToRenderer('event:status-updated', status);
     updateTrayDisplay();
     return res;
@@ -455,15 +496,23 @@ function registerIpcHandlers(): void {
     return probe;
   });
 
-  ipcMain.handle('benchmark:start', async (_e, mode: BenchmarkMode) => {
-    const carrierId = carrierDetector.getCurrent().carrierId;
-    const progress = await benchmarkEngine.runBenchmark(carrierId, mode);
-    const status = await cliService.getStatus({ quietLog: true });
-    sendToRenderer('event:status-updated', status);
-    broadcastHistoryAndRecommendation();
-    updateTrayDisplay();
-    return progress;
-  });
+  ipcMain.handle(
+    'benchmark:start',
+    async (
+      _e,
+      arg: BenchmarkMode | { mode: BenchmarkMode; countryScope?: CountryFilterId }
+    ) => {
+      const mode = typeof arg === 'string' ? arg : arg.mode;
+      const countryScope = typeof arg === 'string' ? 'all' : (arg.countryScope ?? 'all');
+      const carrierId = carrierDetector.getCurrent().carrierId;
+      const progress = await benchmarkEngine.runBenchmark(carrierId, mode, countryScope);
+      const status = await cliService.getStatus({ quietLog: true });
+      sendToRenderer('event:status-updated', status);
+      broadcastHistoryAndRecommendation();
+      updateTrayDisplay();
+      return progress;
+    }
+  );
 
   ipcMain.handle('benchmark:cancel', async () => {
     benchmarkEngine.requestCancel();

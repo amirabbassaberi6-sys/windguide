@@ -35,6 +35,7 @@ import {
   DEFAULT_PROTOCOL_PORTS,
   formatProtocolLabel,
 } from '@shared/presets';
+import { getCountryLabelFa } from '@shared/serverCatalog';
 import {
   AppSettings,
   BenchmarkCandidateStatus,
@@ -42,6 +43,7 @@ import {
   BenchmarkProgress,
   CarrierDetectionResult,
   CarrierId,
+  CountryFilterId,
   LocationsResult,
   ScoredRecommendation,
   TunnelProbeResult,
@@ -63,9 +65,14 @@ interface DashboardTabProps {
   ipActionBusy: 'rotate' | 'fav' | null;
   onRedetectCarrier: () => void;
   onSelectManualCarrier: (carrierId: CarrierId | null) => void;
-  onConnect: (city: string, protocol: WindscribeProtocol, port: number) => void;
+  onConnect: (
+    city: string,
+    protocol: WindscribeProtocol,
+    port: number,
+    options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
+  ) => void;
   onDisconnect: () => void;
-  onStartBenchmark: (mode: BenchmarkMode) => void;
+  onStartBenchmark: (mode: BenchmarkMode, countryScope?: CountryFilterId) => void;
   onCancelBenchmark: () => void;
   onProbeTunnel: () => void;
   onRotateIp: () => void;
@@ -74,6 +81,7 @@ interface DashboardTabProps {
   onToggleGuiTip: (tipKey: string, checked: boolean) => void;
   onCopyText: (text: string, label: string) => void;
   onOpenSettings: () => void;
+  onOpenServers: () => void;
 }
 
 function getScoreColorClasses(score: number, isProven: boolean): string {
@@ -172,11 +180,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   onToggleGuiTip,
   onCopyText,
   onOpenSettings,
+  onOpenServers,
 }) => {
   const [scanMode, setScanMode] = useState<BenchmarkMode>('quick');
+  const [scanCountry, setScanCountry] = useState<CountryFilterId>('all');
   const [checklistOpen, setChecklistOpen] = useState(true);
   const [customConnectOpen, setCustomConnectOpen] = useState(false);
-  const [customCity, setCustomCity] = useState('');
+  const [customTargetId, setCustomTargetId] = useState('');
   const [customProto, setCustomProto] = useState<WindscribeProtocol>('wireguard');
   const [customPort, setCustomPort] = useState<number>(443);
 
@@ -192,14 +202,30 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
     ).length;
   }, [preset.guiTips, settings.checkedGuiTips, carrier.carrierId]);
 
-  const selectableCities = useMemo(() => {
-    if (locations.supported && locations.cities.length > 0) {
-      return locations.cities;
+  const selectableLocations = useMemo(() => {
+    if (locations.locations.length > 0) {
+      return locations.locations.filter((l) => !l.isDisabled);
     }
-    return settings.carrierProfiles[carrier.carrierId]?.candidateCities ?? preset.candidateCities;
-  }, [locations, settings.carrierProfiles, carrier.carrierId, preset.candidateCities]);
+    const fallbackCities =
+      settings.carrierProfiles[carrier.carrierId]?.candidateCities ?? preset.candidateCities;
+    return fallbackCities.map((c) => ({
+      id: c.toLowerCase(),
+      region: '',
+      city: c,
+      nickname: '',
+      connectTarget: c,
+      country: 'other' as const,
+      isProOnly: false,
+      isDisabled: false,
+      is10Gbps: false,
+      rawLine: c,
+    }));
+  }, [locations.locations, settings.carrierProfiles, carrier.carrierId, preset.candidateCities]);
 
-  const activeCustomCity = customCity || recommendation.city || selectableCities[0] || 'Frankfurt';
+  const activeCustomLoc =
+    selectableLocations.find((l) => l.id === customTargetId) ??
+    selectableLocations.find((l) => l.city.toLowerCase() === recommendation.city.toLowerCase()) ??
+    selectableLocations[0];
   const availablePortsForCustomProto = DEFAULT_PROTOCOL_PORTS[customProto] ?? [443];
 
   const CarrierIcon = carrier.carrierId === 'other' ? Wifi : Smartphone;
@@ -735,7 +761,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 id="btn-start-benchmark"
                 type="button"
                 disabled={!vpnStatus.cliInstalled || !vpnStatus.loggedIn || isConnecting}
-                onClick={() => onStartBenchmark(scanMode)}
+                onClick={() => onStartBenchmark(scanMode, scanCountry)}
                 className="fluent-btn-secondary py-2.5 px-4 font-semibold"
               >
                 <Radar className="w-4 h-4 text-blue-600 dark:text-blue-400" />
@@ -744,7 +770,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             {/* Quick / Deep Mode Segmented Toggle */}
             <div className="inline-flex rounded-lg border border-slate-200 dark:border-[#1F2937] bg-slate-100/80 dark:bg-[#0B1120] p-0.5 text-xs">
               <button
@@ -775,6 +801,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
             <button
               type="button"
+              onClick={onOpenServers}
+              className="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400 px-2 py-1"
+            >
+              همه سرورها و آی‌پی‌ها ({locations.locations.length})
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCustomConnectOpen((v) => !v)}
               className="text-xs font-medium text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400 px-2 py-1"
             >
@@ -783,21 +817,54 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
         </div>
 
+        {/* Country Scope Strip for Smart Scan */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1 border-t border-slate-200/70 dark:border-[#1F2937]/80">
+          <span className="text-slate-500 dark:text-slate-400 ml-1">محدوده اسکن هوشمند:</span>
+          {(
+            [
+              { id: 'all', label: 'پیشنهاد اپراتور' },
+              { id: 'top5', label: '۵ کشور منتخب' },
+              { id: 'us', label: 'آمریکا' },
+              { id: 'de', label: 'آلمان' },
+              { id: 'nl', label: 'هلند' },
+              { id: 'jp', label: 'ژاپن' },
+              { id: 'uk', label: 'انگلیس' },
+            ] as Array<{ id: CountryFilterId; label: string }>
+          ).map((scope) => (
+            <button
+              key={scope.id}
+              type="button"
+              disabled={isScanning}
+              onClick={() => setScanCountry(scope.id)}
+              className={`rounded-md px-2.5 py-1 font-medium border transition-colors ${
+                scanCountry === scope.id
+                  ? 'bg-blue-50 text-blue-700 border-blue-300 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/40'
+                  : 'bg-transparent text-slate-500 border-slate-200 hover:text-slate-800 dark:text-slate-400 dark:border-[#1F2937] dark:hover:text-slate-200'
+              }`}
+            >
+              {scope.label}
+            </button>
+          ))}
+        </div>
+
         {/* Optional Manual Quick-Connect Bar */}
-        {customConnectOpen && (
+        {customConnectOpen && activeCustomLoc && (
           <div className="fluent-subcard p-3.5 flex flex-wrap items-end gap-3 animate-fade-slide">
-            <div className="flex-1 min-w-[150px]">
+            <div className="flex-1 min-w-[220px]">
               <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                شهر (City)
+                سرور / دیتاسنتر (آمریکا، آلمان، هلند، ژاپن، انگلیس و سایر)
               </label>
               <select
-                value={activeCustomCity}
-                onChange={(e) => setCustomCity(e.target.value)}
+                value={activeCustomLoc.id}
+                onChange={(e) => setCustomTargetId(e.target.value)}
                 className="fluent-input w-full font-mono-ltr text-xs"
               >
-                {selectableCities.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
+                {selectableLocations.map((loc) => (
+                  <option key={loc.id} value={loc.id}>
+                    {loc.region ? `${loc.region} — ` : ''}
+                    {loc.city}
+                    {loc.nickname ? ` (${loc.nickname})` : ''}
+                    {loc.isProOnly ? ' [Pro]' : ''}
                   </option>
                 ))}
               </select>
@@ -841,7 +908,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <button
               type="button"
               disabled={!vpnStatus.cliInstalled || !vpnStatus.loggedIn || isConnecting || isScanning}
-              onClick={() => onConnect(activeCustomCity, customProto, customPort)}
+              onClick={() =>
+                onConnect(activeCustomLoc.city, customProto, customPort, {
+                  connectTarget: activeCustomLoc.connectTarget,
+                  nickname: activeCustomLoc.nickname,
+                })
+              }
               className="fluent-btn-primary py-2 px-4 text-xs"
             >
               <Play className="w-3.5 h-3.5" />
@@ -914,13 +986,25 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                               : 'hover:bg-slate-100/50 dark:hover:bg-[#162033]/50'
                           }
                         >
-                          <td className="py-2 font-mono-ltr text-right font-semibold text-slate-900 dark:text-slate-100">
-                            {cand.city}
-                            {isWinner && (
-                              <span className="mr-1.5 text-[10px] font-sans font-semibold text-emerald-600 dark:text-emerald-400">
-                                ★ برنده
+                          <td className="py-2 text-right">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono-ltr font-semibold text-slate-900 dark:text-slate-100">
+                                {cand.city}
                               </span>
-                            )}
+                              {cand.nickname && (
+                                <span className="font-mono-ltr text-[10px] text-slate-500 dark:text-slate-400">
+                                  ({cand.nickname})
+                                </span>
+                              )}
+                              <span className="text-[10px] text-slate-400">
+                                • {getCountryLabelFa(cand.country)}
+                              </span>
+                              {isWinner && (
+                                <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                  ★ برنده
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2 font-mono-ltr text-right text-slate-700 dark:text-slate-300">
                             {formatProtocolLabel(cand.protocol)}:{cand.port}
@@ -954,7 +1038,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                             <button
                               type="button"
                               disabled={isScanning || isConnecting || cand.status === 'pro_locked'}
-                              onClick={() => onConnect(cand.city, cand.protocol, cand.port)}
+                              onClick={() =>
+                                onConnect(cand.city, cand.protocol, cand.port, {
+                                  connectTarget: cand.connectTarget,
+                                  nickname: cand.nickname,
+                                })
+                              }
                               className="rounded-md border border-slate-300 dark:border-[#273449] px-2.5 py-1 text-[11px] font-medium hover:bg-[#2563EB] hover:text-white hover:border-[#2563EB] disabled:opacity-40 transition-colors"
                             >
                               اتصال

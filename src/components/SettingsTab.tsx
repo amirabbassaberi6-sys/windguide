@@ -359,11 +359,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <input
                 type="number"
                 min={1}
-                max={8}
+                max={15}
                 value={settings.quickScanCount}
                 onChange={(e) => {
                   const val = Number.parseInt(e.target.value, 10);
-                  if (val >= 1 && val <= 8) {
+                  if (val >= 1 && val <= 15) {
                     void onUpdateSettings({ quickScanCount: val });
                   }
                 }}
@@ -378,11 +378,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <input
                 type="number"
                 min={2}
-                max={12}
+                max={30}
                 value={settings.deepScanCount}
                 onChange={(e) => {
                   const val = Number.parseInt(e.target.value, 10);
-                  if (val >= 2 && val <= 12) {
+                  if (val >= 2 && val <= 30) {
                     void onUpdateSettings({ deepScanCount: val });
                   }
                 }}

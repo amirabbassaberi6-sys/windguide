@@ -2,10 +2,17 @@ import { performance } from 'perf_hooks';
 import { CARRIER_PRESETS } from '../../shared/presets';
 import { buildRecordId, computeStabilityScore } from '../../shared/scoring';
 import {
+  classifyLocationCountry,
+  getCountryLabelFa,
+  matchesCountryFilter,
+} from '../../shared/serverCatalog';
+import {
   BenchmarkCandidateResult,
   BenchmarkMode,
   BenchmarkProgress,
   CarrierId,
+  CountryFilterId,
+  LocationsResult,
   ProtocolPort,
   TunnelProbeResult,
   WindscribeProtocol,
@@ -81,7 +88,6 @@ export async function verifyTunnelConnectivity(
       continue;
     }
 
-    // Fallback to gstatic 204 on failure/timeout
     const fallback = await runSingleHttpProbe(FALLBACK_PROBE_URL, 'GET', PROBE_TIMEOUT_MS);
     if (fallback.ok) {
       latencies.push(fallback.latencyMs);
@@ -130,6 +136,15 @@ export async function verifyTunnelConnectivity(
 
 type ProgressListener = (progress: BenchmarkProgress) => void;
 type HistoryChangedListener = () => void;
+
+interface PlannedCandidate {
+  city: string;
+  nickname?: string;
+  connectTarget: string;
+  country: Exclude<CountryFilterId, 'all' | 'top5'>;
+  protocol: WindscribeProtocol;
+  port: number;
+}
 
 export class BenchmarkEngine {
   private readonly diagnostics: DiagnosticsService;
@@ -218,88 +233,208 @@ export class BenchmarkEngine {
   private buildCandidateMatrix(
     carrierId: CarrierId,
     mode: BenchmarkMode,
-    availableCities: string[]
-  ): Array<{ city: string; protocol: WindscribeProtocol; port: number }> {
+    countryScope: CountryFilterId,
+    locationsResult: LocationsResult
+  ): PlannedCandidate[] {
     const settings = this.storage.getSettings();
     const limit = mode === 'quick' ? settings.quickScanCount : settings.deepScanCount;
     const lockedSet = new Set(this.storage.getProLockedCities().map((c) => c.toLowerCase()));
-    const availableMap = new Map(availableCities.map((c) => [c.toLowerCase(), c]));
 
     const customProfile = settings.carrierProfiles[carrierId] ?? CARRIER_PRESETS[carrierId];
     const preset = CARRIER_PRESETS[carrierId];
-
-    const rawCities =
-      customProfile.candidateCities.length > 0 ? customProfile.candidateCities : preset.candidateCities;
     const rawProtos: ProtocolPort[] =
       customProfile.priorityProtocols.length > 0
         ? customProfile.priorityProtocols
         : preset.priorityProtocols;
 
-    // Intersect with real CLI locations when available
-    let candidateCities: string[];
-    if (availableCities.length > 0) {
-      candidateCities = rawCities
-        .filter((c) => !lockedSet.has(c.toLowerCase()) && availableMap.has(c.toLowerCase()))
-        .map((c) => availableMap.get(c.toLowerCase())!);
-
-      if (candidateCities.length === 0) {
-        candidateCities = availableCities.filter((c) => !lockedSet.has(c.toLowerCase())).slice(0, 6);
-      }
-    } else {
-      candidateCities = rawCities.filter((c) => !lockedSet.has(c.toLowerCase()));
-    }
-
-    if (candidateCities.length === 0) {
-      candidateCities = ['Frankfurt', 'Zurich', 'Amsterdam'];
-    }
-
-    const chosen: Array<{ city: string; protocol: WindscribeProtocol; port: number }> = [];
-    const seenKeys = new Set<string>();
-
-    const tryPush = (city: string, protocol: WindscribeProtocol, port: number) => {
-      if (chosen.length >= limit) return;
-      if (lockedSet.has(city.toLowerCase())) return;
-      const key = `${city.toLowerCase()}::${protocol}:${port}`;
-      if (seenKeys.has(key)) return;
-      seenKeys.add(key);
-      chosen.push({ city, protocol, port });
-    };
-
-    // 1. Prioritize previously proven successful combos for this carrier first
-    const provenRecords = this.storage
-      .getHistory()
-      .filter(
-        (r) =>
-          r.carrierId === carrierId &&
-          r.successCount > 0 &&
-          !lockedSet.has(r.city.toLowerCase()) &&
-          (availableCities.length === 0 || availableMap.has(r.city.toLowerCase()))
-      )
-      .sort((a, b) => computeStabilityScore(b).total - computeStabilityScore(a).total);
-
-    for (const rec of provenRecords) {
-      const canonicalCity = availableMap.get(rec.city.toLowerCase()) ?? rec.city;
-      tryPush(canonicalCity, rec.protocol, rec.port);
-    }
-
-    // 2. Diverse wave from carrier profile so Quick Mode tests both top cities and fallback protocols
     const firstProto = rawProtos[0] ?? { protocol: 'wireguard' as WindscribeProtocol, port: 443 };
     const secondProto = rawProtos[1];
     const altProtocol = rawProtos.find((p) => p.protocol !== firstProto.protocol);
 
-    if (candidateCities[0]) tryPush(candidateCities[0], firstProto.protocol, firstProto.port);
-    if (candidateCities[1]) tryPush(candidateCities[1], firstProto.protocol, firstProto.port);
-    if (candidateCities[0] && altProtocol) {
-      tryPush(candidateCities[0], altProtocol.protocol, altProtocol.port);
-    }
-    if (candidateCities[0] && secondProto) {
-      tryPush(candidateCities[0], secondProto.protocol, secondProto.port);
+    // Filter active non-disabled locations matching countryScope
+    const scopedLocs = locationsResult.locations.filter(
+      (loc) =>
+        !loc.isDisabled &&
+        !lockedSet.has(loc.city.toLowerCase()) &&
+        !lockedSet.has(loc.connectTarget.toLowerCase()) &&
+        matchesCountryFilter(loc.country, countryScope)
+    );
+
+    const chosen: PlannedCandidate[] = [];
+    const seenKeys = new Set<string>();
+
+    const tryPush = (item: PlannedCandidate) => {
+      if (chosen.length >= limit) return;
+      if (lockedSet.has(item.city.toLowerCase())) return;
+      const key = `${item.connectTarget.toLowerCase()}::${item.protocol}:${item.port}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      chosen.push(item);
+    };
+
+    // 1. Prioritize previously proven successful combos matching carrier + countryScope first
+    const provenRecords = this.storage
+      .getHistory()
+      .filter((r) => {
+        const c = r.country ?? classifyLocationCountry('', r.city);
+        return (
+          r.carrierId === carrierId &&
+          r.successCount > 0 &&
+          !lockedSet.has(r.city.toLowerCase()) &&
+          matchesCountryFilter(c, countryScope)
+        );
+      })
+      .sort((a, b) => computeStabilityScore(b).total - computeStabilityScore(a).total);
+
+    for (const rec of provenRecords) {
+      const matchedLoc = scopedLocs.find(
+        (l) =>
+          l.city.toLowerCase() === rec.city.toLowerCase() &&
+          (!rec.nickname || l.nickname.toLowerCase() === rec.nickname.toLowerCase())
+      );
+      tryPush({
+        city: matchedLoc?.city ?? rec.city,
+        nickname: matchedLoc?.nickname ?? rec.nickname,
+        connectTarget: matchedLoc?.connectTarget ?? rec.city,
+        country: matchedLoc?.country ?? rec.country ?? classifyLocationCountry('', rec.city),
+        protocol: rec.protocol,
+        port: rec.port,
+      });
     }
 
-    // 3. Fill remaining slots systematically across (protocol priority x city priority)
+    // 2. When scanning a specific country (US/DE/NL/JP/UK) or top5, prioritize distinct datacenters/cities in that scope
+    if (countryScope !== 'all') {
+      // Order scoped locations: free/unlocked first when available, then 10Gbps, then distinct cities
+      const orderedLocs = [...scopedLocs].sort((a, b) => {
+        if (a.isProOnly !== b.isProOnly) return a.isProOnly ? 1 : -1;
+        if (a.is10Gbps !== b.is10Gbps) return a.is10Gbps ? -1 : 1;
+        return 0;
+      });
+
+      // Spread across distinct cities first before repeating another datacenter in the same city
+      const distinctCityFirst: typeof orderedLocs = [];
+      const secondaryDatacenters: typeof orderedLocs = [];
+      const seenCity = new Set<string>();
+      for (const loc of orderedLocs) {
+        const key = loc.city.toLowerCase();
+        if (!seenCity.has(key)) {
+          seenCity.add(key);
+          distinctCityFirst.push(loc);
+        } else {
+          secondaryDatacenters.push(loc);
+        }
+      }
+      const prioritizedLocs = [...distinctCityFirst, ...secondaryDatacenters];
+
+      // Wave A: top locations with #1 protocol + fallback protocol on #1 location
+      if (prioritizedLocs[0]) {
+        const l0 = prioritizedLocs[0];
+        tryPush({
+          city: l0.city,
+          nickname: l0.nickname,
+          connectTarget: l0.connectTarget,
+          country: l0.country,
+          protocol: firstProto.protocol,
+          port: firstProto.port,
+        });
+      }
+      if (prioritizedLocs[1]) {
+        const l1 = prioritizedLocs[1];
+        tryPush({
+          city: l1.city,
+          nickname: l1.nickname,
+          connectTarget: l1.connectTarget,
+          country: l1.country,
+          protocol: firstProto.protocol,
+          port: firstProto.port,
+        });
+      }
+      if (prioritizedLocs[0] && altProtocol) {
+        const l0 = prioritizedLocs[0];
+        tryPush({
+          city: l0.city,
+          nickname: l0.nickname,
+          connectTarget: l0.connectTarget,
+          country: l0.country,
+          protocol: altProtocol.protocol,
+          port: altProtocol.port,
+        });
+      }
+
+      // Wave B: sweep all prioritized datacenters across protocols
+      for (const proto of rawProtos) {
+        for (const loc of prioritizedLocs) {
+          tryPush({
+            city: loc.city,
+            nickname: loc.nickname,
+            connectTarget: loc.connectTarget,
+            country: loc.country,
+            protocol: proto.protocol,
+            port: proto.port,
+          });
+          if (chosen.length >= limit) break;
+        }
+        if (chosen.length >= limit) break;
+      }
+
+      return chosen;
+    }
+
+    // 3. Default carrier-wide scan (intersected with real CLI locations when supported)
+    const rawCities =
+      customProfile.candidateCities.length > 0 ? customProfile.candidateCities : preset.candidateCities;
+    const locByCity = new Map<string, (typeof scopedLocs)[number]>();
+    for (const loc of scopedLocs) {
+      const k = loc.city.toLowerCase();
+      if (!locByCity.has(k) || (!loc.isProOnly && locByCity.get(k)?.isProOnly)) {
+        locByCity.set(k, loc);
+      }
+    }
+
+    const candidateEntries: Array<{
+      city: string;
+      nickname?: string;
+      connectTarget: string;
+      country: Exclude<CountryFilterId, 'all' | 'top5'>;
+    }> = rawCities
+      .filter((c) => !lockedSet.has(c.toLowerCase()))
+      .filter((c) => !locationsResult.supported || locByCity.has(c.toLowerCase()))
+      .map((c) => {
+        const matched = locByCity.get(c.toLowerCase());
+        return {
+          city: matched?.city ?? c,
+          nickname: matched?.nickname,
+          connectTarget: matched?.connectTarget ?? c,
+          country: matched?.country ?? classifyLocationCountry('', c),
+        };
+      });
+
+    if (candidateEntries.length === 0) {
+      candidateEntries.push(
+        { city: 'Frankfurt', connectTarget: 'Frankfurt', country: 'de' },
+        { city: 'Amsterdam', connectTarget: 'Amsterdam', country: 'nl' },
+        { city: 'London', connectTarget: 'London', country: 'uk' },
+        { city: 'New York', connectTarget: 'New York', country: 'us' },
+        { city: 'Tokyo', connectTarget: 'Tokyo', country: 'jp' }
+      );
+    }
+
+    if (candidateEntries[0]) {
+      tryPush({ ...candidateEntries[0], protocol: firstProto.protocol, port: firstProto.port });
+    }
+    if (candidateEntries[1]) {
+      tryPush({ ...candidateEntries[1], protocol: firstProto.protocol, port: firstProto.port });
+    }
+    if (candidateEntries[0] && altProtocol) {
+      tryPush({ ...candidateEntries[0], protocol: altProtocol.protocol, port: altProtocol.port });
+    }
+    if (candidateEntries[0] && secondProto) {
+      tryPush({ ...candidateEntries[0], protocol: secondProto.protocol, port: secondProto.port });
+    }
+
     for (const proto of rawProtos) {
-      for (const city of candidateCities) {
-        tryPush(city, proto.protocol, proto.port);
+      for (const entry of candidateEntries) {
+        tryPush({ ...entry, protocol: proto.protocol, port: proto.port });
         if (chosen.length >= limit) break;
       }
       if (chosen.length >= limit) break;
@@ -308,7 +443,11 @@ export class BenchmarkEngine {
     return chosen;
   }
 
-  public async runBenchmark(carrierId: CarrierId, mode: BenchmarkMode): Promise<BenchmarkProgress> {
+  public async runBenchmark(
+    carrierId: CarrierId,
+    mode: BenchmarkMode,
+    countryScope: CountryFilterId = 'all'
+  ): Promise<BenchmarkProgress> {
     if (this.running && this.currentProgress) {
       return this.currentProgress;
     }
@@ -318,15 +457,20 @@ export class BenchmarkEngine {
 
     const runId = `scan-${Date.now()}`;
     const startedAt = new Date().toISOString();
+    const scopeLabel =
+      countryScope === 'all'
+        ? 'پیشنهاد اپراتور'
+        : countryScope === 'top5'
+          ? '۵ کشور منتخب (آمریکا، آلمان، هلند، ژاپن، انگلیس)'
+          : getCountryLabelFa(countryScope);
 
     this.diagnostics.log({
       source: 'benchmark',
       level: 'info',
-      title: `شروع اسکن هوشمند (${mode === 'quick' ? 'سریع' : 'عمیق'}) برای ${CARRIER_PRESETS[carrierId].nameFa}`,
+      title: `شروع اسکن هوشمند (${mode === 'quick' ? 'سریع' : 'عمیق'} • ${scopeLabel}) برای ${CARRIER_PRESETS[carrierId].nameFa}`,
     });
 
     try {
-      // Check CLI availability before starting scan
       const initialStatus = await this.cli.getStatus({ quietLog: true });
       if (!initialStatus.cliInstalled || !initialStatus.loggedIn) {
         const failedProgress: BenchmarkProgress = {
@@ -334,6 +478,7 @@ export class BenchmarkEngine {
           active: false,
           cancelling: false,
           mode,
+          countryScope,
           carrierId,
           currentIndex: 0,
           total: 0,
@@ -348,11 +493,14 @@ export class BenchmarkEngine {
       }
 
       const locationsResult = await this.cli.getLocations(false);
-      const matrix = this.buildCandidateMatrix(carrierId, mode, locationsResult.cities);
+      const matrix = this.buildCandidateMatrix(carrierId, mode, countryScope, locationsResult);
 
       const candidates: BenchmarkCandidateResult[] = matrix.map((item) => ({
-        id: buildRecordId(carrierId, item.city, item.protocol, item.port),
+        id: `${buildRecordId(carrierId, item.city, item.protocol, item.port)}::${item.connectTarget.toLowerCase()}`,
         city: item.city,
+        nickname: item.nickname,
+        connectTarget: item.connectTarget,
+        country: item.country,
         protocol: item.protocol,
         port: item.port,
         status: 'queued',
@@ -368,10 +516,11 @@ export class BenchmarkEngine {
         active: true,
         cancelling: false,
         mode,
+        countryScope,
         carrierId,
         currentIndex: 0,
         total: candidates.length,
-        phaseTextFa: `آماده‌سازی ${candidates.length} کاندیدا برای اسکن...`,
+        phaseTextFa: `آماده‌سازی ${candidates.length} کاندیدا (${scopeLabel}) برای اسکن...`,
         candidates,
         winner: null,
         startedAt,
@@ -386,6 +535,7 @@ export class BenchmarkEngine {
       for (let i = 0; i < candidates.length; i++) {
         const cand = candidates[i];
         progress.currentIndex = i;
+        const displayName = cand.nickname ? `${cand.city} (${cand.nickname})` : cand.city;
 
         if (this.cancelRequested) {
           for (let j = i; j < candidates.length; j++) {
@@ -397,7 +547,10 @@ export class BenchmarkEngine {
           break;
         }
 
-        if (runLockedCities.has(cand.city.toLowerCase())) {
+        if (
+          runLockedCities.has(cand.city.toLowerCase()) ||
+          runLockedCities.has(cand.connectTarget.toLowerCase())
+        ) {
           cand.status = 'pro_locked';
           cand.errorReason = 'نیازمند اشتراک Pro (رد شد)';
           this.emitProgress(progress);
@@ -406,7 +559,7 @@ export class BenchmarkEngine {
 
         // Step 1: Clean Pre-State — explicitly disconnect and verify Disconnected (max 5s)
         cand.status = 'disconnecting';
-        progress.phaseTextFa = `[${i + 1}/${candidates.length}] قطع اتصال قبلی پیش از تست ${cand.city} (${cand.protocol}:${cand.port})...`;
+        progress.phaseTextFa = `[${i + 1}/${candidates.length}] قطع اتصال قبلی پیش از تست ${displayName} (${cand.protocol}:${cand.port})...`;
         this.emitProgress(progress);
 
         await this.cli.disconnect(5000);
@@ -417,12 +570,12 @@ export class BenchmarkEngine {
           continue;
         }
 
-        // Step 2: Connect Attempt
+        // Step 2: Connect Attempt (targeting specific datacenter nickname or city)
         cand.status = 'connecting';
-        progress.phaseTextFa = `[${i + 1}/${candidates.length}] در حال اتصال به ${cand.city} با ${cand.protocol}:${cand.port}...`;
+        progress.phaseTextFa = `[${i + 1}/${candidates.length}] در حال اتصال به ${displayName} با ${cand.protocol}:${cand.port}...`;
         this.emitProgress(progress);
 
-        const connectOutcome = await this.cli.connect(cand.city, cand.protocol, cand.port, {
+        const connectOutcome = await this.cli.connect(cand.connectTarget, cand.protocol, cand.port, {
           timeoutMs: connectTimeoutMs,
           shouldCancel: () => this.cancelRequested,
         });
@@ -430,8 +583,8 @@ export class BenchmarkEngine {
         cand.connectTimeMs = connectOutcome.connectTimeMs;
 
         if (connectOutcome.proLocked) {
-          runLockedCities.add(cand.city.toLowerCase());
-          await this.storage.markCityProLocked(cand.city);
+          runLockedCities.add(cand.connectTarget.toLowerCase());
+          await this.storage.markCityProLocked(cand.connectTarget);
           cand.status = 'pro_locked';
           cand.errorReason = connectOutcome.errorFa || 'نیازمند اشتراک Pro';
           this.notifyHistoryChanged();
@@ -453,6 +606,8 @@ export class BenchmarkEngine {
           await this.storage.recordAttempt({
             carrierId,
             city: cand.city,
+            nickname: cand.nickname,
+            country: cand.country,
             protocol: cand.protocol,
             port: cand.port,
             success: false,
@@ -467,7 +622,7 @@ export class BenchmarkEngine {
         // Step 3: Real End-to-End Tunnel Verification (wait 1s settle + 3 real 204 HTTP probes)
         cand.status = 'verifying_tunnel';
         cand.assignedIp = connectOutcome.status.assignedIp;
-        progress.phaseTextFa = `[${i + 1}/${candidates.length}] تست واقعی عبور ترافیک تونل روی ${cand.city}...`;
+        progress.phaseTextFa = `[${i + 1}/${candidates.length}] تست واقعی عبور ترافیک تونل روی ${displayName}...`;
         this.emitProgress(progress);
 
         await sleep(1000);
@@ -484,7 +639,6 @@ export class BenchmarkEngine {
         cand.probesTotal = probe.probesTotal;
         cand.avgLatencyMs = probe.avgLatencyMs;
 
-        // Re-check status if IP wasn't populated yet right after handshake
         if (!cand.assignedIp) {
           const freshStatus = await this.cli.getStatus({ quietLog: true });
           cand.assignedIp = freshStatus.assignedIp;
@@ -496,6 +650,8 @@ export class BenchmarkEngine {
           await this.storage.recordAttempt({
             carrierId,
             city: cand.city,
+            nickname: cand.nickname,
+            country: cand.country,
             protocol: cand.protocol,
             port: cand.port,
             success: false,
@@ -508,10 +664,11 @@ export class BenchmarkEngine {
           continue;
         }
 
-        // Passed! Persist metrics & calculate score
         const updatedHistory = await this.storage.recordAttempt({
           carrierId,
           city: cand.city,
+          nickname: cand.nickname,
+          country: cand.country,
           protocol: cand.protocol,
           port: cand.port,
           success: true,
@@ -519,7 +676,8 @@ export class BenchmarkEngine {
           avgLatencyMs: probe.avgLatencyMs,
           connectTimeMs: cand.connectTimeMs,
         });
-        const matchedRec = updatedHistory.find((r) => r.id === cand.id);
+        const recId = buildRecordId(carrierId, cand.city, cand.protocol, cand.port);
+        const matchedRec = updatedHistory.find((r) => r.id === recId);
         cand.stabilityScore = matchedRec ? computeStabilityScore(matchedRec).total : 70;
         cand.status = 'passed';
         currentlyConnectedCandidateId = cand.id;
@@ -528,11 +686,9 @@ export class BenchmarkEngine {
         this.emitProgress(progress);
       }
 
-      // Rank passing candidates to select the best working winner
       const passed = candidates
         .filter((c) => c.status === 'passed')
         .sort((a, b) => {
-          // Prefer full 3/3 probe pass first, then lowest latency, then highest stability score
           if (b.probesPassed !== a.probesPassed) return b.probesPassed - a.probesPassed;
           const latA = a.avgLatencyMs ?? 9999;
           const latB = b.avgLatencyMs ?? 9999;
@@ -544,22 +700,26 @@ export class BenchmarkEngine {
       progress.winner = winner;
 
       if (winner) {
+        const winLabel = winner.nickname ? `${winner.city} (${winner.nickname})` : winner.city;
         if (currentlyConnectedCandidateId === winner.id) {
-          progress.phaseTextFa = `برنده اسکن: ${winner.city} (${winner.protocol}:${winner.port}) با پینگ ${winner.avgLatencyMs}ms — اتصال فعال ماند.`;
+          progress.phaseTextFa = `برنده اسکن: ${winLabel} (${winner.protocol}:${winner.port}) با پینگ ${winner.avgLatencyMs}ms — اتصال فعال ماند.`;
         } else {
-          progress.phaseTextFa = `در حال اتصال به بهترین سرور یافت‌شده: ${winner.city} (${winner.protocol}:${winner.port})...`;
+          progress.phaseTextFa = `در حال اتصال به بهترین سرور یافت‌شده: ${winLabel} (${winner.protocol}:${winner.port})...`;
           this.emitProgress(progress);
           await this.cli.disconnect(5000);
-          const finalConnect = await this.cli.connect(winner.city, winner.protocol, winner.port, {
-            timeoutMs: connectTimeoutMs,
-          });
+          const finalConnect = await this.cli.connect(
+            winner.connectTarget,
+            winner.protocol,
+            winner.port,
+            { timeoutMs: connectTimeoutMs }
+          );
           if (finalConnect.ok) {
             if (finalConnect.status.assignedIp) {
               winner.assignedIp = finalConnect.status.assignedIp;
             }
-            progress.phaseTextFa = `اسکن تکمیل شد — متصل به برنده: ${winner.city} (${winner.protocol}:${winner.port}) با پینگ ${winner.avgLatencyMs}ms`;
+            progress.phaseTextFa = `اسکن تکمیل شد — متصل به برنده: ${winLabel} (${winner.protocol}:${winner.port}) با پینگ ${winner.avgLatencyMs}ms`;
           } else {
-            progress.phaseTextFa = `اسکن تکمیل شد؛ اتصال مجدد به ${winner.city} انجام نشد — می‌توانید از جدول زیر دستی متصل شوید.`;
+            progress.phaseTextFa = `اسکن تکمیل شد؛ اتصال مجدد به ${winLabel} انجام نشد — می‌توانید از جدول زیر دستی متصل شوید.`;
           }
         }
       } else {

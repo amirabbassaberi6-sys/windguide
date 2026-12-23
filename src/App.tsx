@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
+  Globe,
   LayoutDashboard,
   Loader2,
   Settings,
@@ -14,6 +15,7 @@ import {
   BenchmarkProgress,
   CarrierDetectionResult,
   CarrierId,
+  CountryFilterId,
   DiagnosticLogEntry,
   LocationsResult,
   ScoredRecommendation,
@@ -25,11 +27,12 @@ import {
 import { DashboardTab } from './components/DashboardTab';
 import { DiagnosticsTab } from './components/DiagnosticsTab';
 import { RankingsTab } from './components/RankingsTab';
+import { ServersTab } from './components/ServersTab';
 import { SettingsTab } from './components/SettingsTab';
 import { Titlebar } from './components/Titlebar';
 import { ToastItem, ToastStack } from './components/ToastStack';
 
-type NavTab = 'dashboard' | 'rankings' | 'diagnostics' | 'settings';
+type NavTab = 'dashboard' | 'servers' | 'rankings' | 'diagnostics' | 'settings';
 
 const INITIAL_CARRIER: CarrierDetectionResult = {
   carrierId: 'other',
@@ -71,7 +74,10 @@ const INITIAL_STATUS: WindscribeStatus = {
 const INITIAL_LOCATIONS: LocationsResult = {
   locations: [],
   cities: [],
+  staticIps: [],
+  favorites: [],
   supported: false,
+  isFallbackCatalog: true,
   fetchedAt: '',
 };
 
@@ -94,6 +100,7 @@ export default function App() {
   const [lastTunnelProbe, setLastTunnelProbe] = useState<TunnelProbeResult | null>(null);
 
   const [detectingCarrier, setDetectingCarrier] = useState(false);
+  const [refreshingLocations, setRefreshingLocations] = useState(false);
   const [connectingAction, setConnectingAction] = useState(false);
   const [probingTunnel, setProbingTunnel] = useState(false);
   const [ipActionBusy, setIpActionBusy] = useState<'rotate' | 'fav' | null>(null);
@@ -111,7 +118,6 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Sync Tailwind dark class on <html>
   useEffect(() => {
     const root = document.documentElement;
     if (settings.theme === 'dark') {
@@ -121,7 +127,6 @@ export default function App() {
     }
   }, [settings.theme]);
 
-  // Bootstrap and subscribe to main process IPC push events
   useEffect(() => {
     if (!window.windGuide) {
       setBridgeMissing(true);
@@ -189,14 +194,11 @@ export default function App() {
     };
   }, [pushToast]);
 
-  const handleUpdateSettings = useCallback(
-    async (partial: Partial<AppSettings>) => {
-      if (!window.windGuide) return;
-      const updated = await window.windGuide.updateSettings(partial);
-      setSettings(updated);
-    },
-    []
-  );
+  const handleUpdateSettings = useCallback(async (partial: Partial<AppSettings>) => {
+    if (!window.windGuide) return;
+    const updated = await window.windGuide.updateSettings(partial);
+    setSettings(updated);
+  }, []);
 
   const handleToggleTheme = useCallback(() => {
     void handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' });
@@ -220,35 +222,60 @@ export default function App() {
     }
   }, [pushToast]);
 
-  const handleSelectManualCarrier = useCallback(
-    async (carrierId: CarrierId | null) => {
-      if (!window.windGuide) return;
-      const next = await window.windGuide.setManualCarrier(carrierId);
-      setCarrier(next);
-      const rec = await window.windGuide.getRecommendation(next.carrierId);
-      setRecommendation(rec);
-    },
-    []
-  );
+  const handleRefreshLocations = useCallback(async () => {
+    if (!window.windGuide) return;
+    setRefreshingLocations(true);
+    try {
+      const next = await window.windGuide.getLocations(true);
+      setLocations(next);
+      if (next.supported) {
+        pushToast(
+          'success',
+          `لیست زنده Windscribe بروزرسانی شد (${next.locations.length} دیتاسنتر در ${next.cities.length} شهر).`
+        );
+      } else {
+        pushToast(
+          'warn',
+          next.warningMessageFa || 'لیست زنده از CLI دریافت نشد؛ کاتالوگ پایه ۵ کشور فعال است.'
+        );
+      }
+    } finally {
+      setRefreshingLocations(false);
+    }
+  }, [pushToast]);
+
+  const handleSelectManualCarrier = useCallback(async (carrierId: CarrierId | null) => {
+    if (!window.windGuide) return;
+    const next = await window.windGuide.setManualCarrier(carrierId);
+    setCarrier(next);
+    const rec = await window.windGuide.getRecommendation(next.carrierId);
+    setRecommendation(rec);
+  }, []);
 
   const handleConnect = useCallback(
-    async (city: string, protocol: WindscribeProtocol, port: number) => {
+    async (
+      city: string,
+      protocol: WindscribeProtocol,
+      port: number,
+      options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
+    ) => {
       if (!window.windGuide) return;
       setConnectingAction(true);
       setActiveTab('dashboard');
+      const label = options?.nickname ? `${city} (${options.nickname})` : city;
       try {
-        const res = await window.windGuide.connect(city, protocol, port);
+        const res = await window.windGuide.connect(city, protocol, port, options);
         setVpnStatus(res.status);
         if (res.tunnelProbe) setLastTunnelProbe(res.tunnelProbe);
         if (res.ok) {
           pushToast(
             'success',
-            `متصل به ${city} (${protocol}:${port})${res.tunnelProbe?.avgLatencyMs ? ` — پینگ ${res.tunnelProbe.avgLatencyMs}ms` : ''}`
+            `متصل به ${label} (${protocol}:${port})${res.tunnelProbe?.avgLatencyMs ? ` — پینگ ${res.tunnelProbe.avgLatencyMs}ms` : ''}`
           );
         } else if (res.proLocked) {
-          pushToast('warn', res.errorFa || `سرور ${city} نیازمند اشتراک Pro است.`);
+          pushToast('warn', res.errorFa || `سرور ${label} نیازمند اشتراک Pro است.`);
         } else {
-          pushToast('error', res.errorFa || `اتصال به ${city} ناموفق بود.`);
+          pushToast('error', res.errorFa || `اتصال به ${label} ناموفق بود.`);
         }
       } finally {
         setConnectingAction(false);
@@ -271,10 +298,11 @@ export default function App() {
   }, [pushToast]);
 
   const handleStartBenchmark = useCallback(
-    async (mode: BenchmarkMode) => {
+    async (mode: BenchmarkMode, countryScope: CountryFilterId = 'all') => {
       if (!window.windGuide) return;
+      setActiveTab('dashboard');
       pushToast('info', `اسکن هوشمند (${mode === 'quick' ? 'سریع' : 'عمیق'}) آغاز شد...`);
-      const finalProgress = await window.windGuide.startBenchmark(mode);
+      const finalProgress = await window.windGuide.startBenchmark(mode, countryScope);
       setBenchmark(finalProgress);
       if (finalProgress.winner) {
         pushToast(
@@ -333,6 +361,8 @@ export default function App() {
       const res = await window.windGuide.favoriteIp();
       if (res.status === 'ok') {
         pushToast('success', res.messageFa);
+      } else if (res.status === 'already_in_progress') {
+        pushToast('info', res.messageFa);
       } else if (res.status === 'pro_required') {
         pushToast('warn', res.messageFa);
       } else {
@@ -451,6 +481,7 @@ export default function App() {
     badge?: number;
   }> = [
     { id: 'dashboard', label: 'داشبورد هوشمند', icon: LayoutDashboard },
+    { id: 'servers', label: 'سرورها و آی‌پی‌ها', icon: Globe, badge: locations.locations.length },
     { id: 'rankings', label: 'رتبه‌بندی و تاریخچه', icon: BarChart3, badge: history.length },
     { id: 'diagnostics', label: 'لاگ زنده', icon: Terminal, badge: logs.length },
     { id: 'settings', label: 'تنظیمات', icon: Settings },
@@ -467,7 +498,7 @@ export default function App() {
         onWindowAction={(action) => void window.windGuide?.windowAction(action)}
       />
 
-      {/* Focused 4-Tab Navigation Bar */}
+      {/* Focused Navigation Bar */}
       <nav
         aria-label="ناوبری اصلی"
         className="shrink-0 border-b border-slate-200 dark:border-[#1F2937] bg-white/80 dark:bg-[#0D1526]/90 px-4 py-2"
@@ -543,9 +574,9 @@ export default function App() {
                   ipActionBusy={ipActionBusy}
                   onRedetectCarrier={() => void handleRedetectCarrier()}
                   onSelectManualCarrier={(cid) => void handleSelectManualCarrier(cid)}
-                  onConnect={(city, proto, port) => void handleConnect(city, proto, port)}
+                  onConnect={(city, proto, port, opts) => void handleConnect(city, proto, port, opts)}
                   onDisconnect={() => void handleDisconnect()}
-                  onStartBenchmark={(mode) => void handleStartBenchmark(mode)}
+                  onStartBenchmark={(mode, scope) => void handleStartBenchmark(mode, scope)}
                   onCancelBenchmark={() => void handleCancelBenchmark()}
                   onProbeTunnel={() => void handleProbeTunnel()}
                   onRotateIp={() => void handleRotateIp()}
@@ -554,6 +585,23 @@ export default function App() {
                   onToggleGuiTip={handleToggleGuiTip}
                   onCopyText={handleCopyText}
                   onOpenSettings={() => setActiveTab('settings')}
+                  onOpenServers={() => setActiveTab('servers')}
+                />
+              )}
+
+              {activeTab === 'servers' && (
+                <ServersTab
+                  activeCarrierId={carrier.carrierId}
+                  locations={locations}
+                  history={history}
+                  proLockedCities={proLockedCities}
+                  cliReady={vpnStatus.cliInstalled && vpnStatus.loggedIn}
+                  busy={connectingAction || Boolean(benchmark?.active)}
+                  refreshingLocations={refreshingLocations}
+                  onRefreshLocations={() => void handleRefreshLocations()}
+                  onConnect={(city, proto, port, opts) => void handleConnect(city, proto, port, opts)}
+                  onScanCountry={(mode, scope) => void handleStartBenchmark(mode, scope)}
+                  onCopyText={handleCopyText}
                 />
               )}
 

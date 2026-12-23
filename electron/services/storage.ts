@@ -2,16 +2,18 @@ import fs from 'fs/promises';
 import path from 'path';
 import { createDefaultCarrierProfiles, createDefaultSettings } from '../../shared/presets';
 import { buildRecordId } from '../../shared/scoring';
+import { classifyLocationCountry } from '../../shared/serverCatalog';
 import {
   AppSettings,
   CarrierDetectionResult,
   CarrierId,
+  CountryFilterId,
   PersistedState,
   ServerHistoryRecord,
   WindscribeProtocol,
 } from '../../shared/types';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 function createInitialState(): PersistedState {
   return {
@@ -24,7 +26,7 @@ function createInitialState(): PersistedState {
   };
 }
 
-function mergeSettings(raw?: Partial<AppSettings>): AppSettings {
+function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSettings {
   const defaults = createDefaultSettings();
   if (!raw || typeof raw !== 'object') return defaults;
 
@@ -34,15 +36,28 @@ function mergeSettings(raw?: Partial<AppSettings>): AppSettings {
     (Object.keys(defaultProfiles) as CarrierId[]).forEach((cid) => {
       const incoming = raw.carrierProfiles?.[cid];
       if (incoming) {
+        let cities =
+          Array.isArray(incoming.candidateCities) && incoming.candidateCities.length > 0
+            ? [...incoming.candidateCities]
+            : [...defaultProfiles[cid].candidateCities];
+
+        // On upgrade from v1 -> v2, append newly introduced priority cities (US/DE/NL/JP/UK) cleanly
+        if (migrateFromV1) {
+          const existingLower = new Set(cities.map((c) => c.toLowerCase()));
+          for (const defCity of defaultProfiles[cid].candidateCities) {
+            if (!existingLower.has(defCity.toLowerCase())) {
+              cities.push(defCity);
+              existingLower.add(defCity.toLowerCase());
+            }
+          }
+        }
+
         mergedProfiles[cid] = {
           priorityProtocols:
             Array.isArray(incoming.priorityProtocols) && incoming.priorityProtocols.length > 0
               ? incoming.priorityProtocols
               : defaultProfiles[cid].priorityProtocols,
-          candidateCities:
-            Array.isArray(incoming.candidateCities) && incoming.candidateCities.length > 0
-              ? incoming.candidateCities
-              : defaultProfiles[cid].candidateCities,
+          candidateCities: cities,
         };
       }
     });
@@ -60,17 +75,26 @@ function mergeSettings(raw?: Partial<AppSettings>): AppSettings {
         ? raw.scanConnectTimeoutSec
         : defaults.scanConnectTimeoutSec,
     quickScanCount:
-      typeof raw.quickScanCount === 'number' && raw.quickScanCount >= 1 && raw.quickScanCount <= 12
+      typeof raw.quickScanCount === 'number' && raw.quickScanCount >= 1 && raw.quickScanCount <= 15
         ? raw.quickScanCount
         : defaults.quickScanCount,
     deepScanCount:
-      typeof raw.deepScanCount === 'number' && raw.deepScanCount >= 1 && raw.deepScanCount <= 20
+      typeof raw.deepScanCount === 'number' && raw.deepScanCount >= 1 && raw.deepScanCount <= 30
         ? raw.deepScanCount
         : defaults.deepScanCount,
     carrierProfiles: mergedProfiles,
     checkedGuiTips:
       raw.checkedGuiTips && typeof raw.checkedGuiTips === 'object' ? { ...raw.checkedGuiTips } : {},
   };
+}
+
+function appendUniqueIp(existing: string[] | undefined, ip: string | undefined): string[] {
+  const list = Array.isArray(existing) ? [...existing] : [];
+  const clean = (ip ?? '').trim();
+  if (clean && !list.includes(clean)) {
+    list.unshift(clean);
+  }
+  return list.slice(0, 25);
 }
 
 /**
@@ -98,20 +122,33 @@ export class AtomicJsonStorage {
     try {
       const rawText = await fs.readFile(this.filePath, 'utf-8');
       const parsed = JSON.parse(rawText) as Partial<PersistedState>;
+      const isV1Upgrade = (parsed.schemaVersion ?? 1) < SCHEMA_VERSION;
+
+      const hydratedHistory = Array.isArray(parsed.history)
+        ? parsed.history.map((rec) => ({
+            ...rec,
+            country: rec.country ?? classifyLocationCountry('', rec.city),
+            seenIps: appendUniqueIp(rec.seenIps, rec.assignedIp),
+          }))
+        : [];
+
       this.state = {
         schemaVersion: SCHEMA_VERSION,
-        settings: mergeSettings(parsed.settings),
-        history: Array.isArray(parsed.history) ? parsed.history : [],
+        settings: mergeSettings(parsed.settings, isV1Upgrade),
+        history: hydratedHistory,
         proLockedCities: Array.isArray(parsed.proLockedCities)
           ? Array.from(new Set(parsed.proLockedCities.filter((x): x is string => typeof x === 'string')))
           : [],
         lastDetectedCarrier: parsed.lastDetectedCarrier ?? null,
         manualCarrierOverride: parsed.manualCarrierOverride ?? null,
       };
+
+      if (isV1Upgrade) {
+        await this.persist();
+      }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'ENOENT') {
-        // Backup corrupt file before reinitializing cleanly
         try {
           await fs.copyFile(this.filePath, `${this.filePath}.corrupt.${Date.now()}.bak`);
         } catch {
@@ -185,6 +222,8 @@ export class AtomicJsonStorage {
   public async recordAttempt(input: {
     carrierId: CarrierId;
     city: string;
+    nickname?: string;
+    country?: Exclude<CountryFilterId, 'all' | 'top5'>;
     protocol: WindscribeProtocol;
     port: number;
     success: boolean;
@@ -194,6 +233,7 @@ export class AtomicJsonStorage {
   }): Promise<ServerHistoryRecord[]> {
     const id = buildRecordId(input.carrierId, input.city, input.protocol, input.port);
     const now = new Date().toISOString();
+    const country = input.country ?? classifyLocationCountry('', input.city);
     const existingIndex = this.state.history.findIndex((r) => r.id === id);
 
     if (existingIndex >= 0) {
@@ -215,7 +255,10 @@ export class AtomicJsonStorage {
       const updated: ServerHistoryRecord = {
         ...prev,
         city: input.city,
+        nickname: input.nickname || prev.nickname,
+        country: prev.country ?? country,
         assignedIp: input.assignedIp || prev.assignedIp,
+        seenIps: appendUniqueIp(prev.seenIps, input.assignedIp || prev.assignedIp),
         avgLatencyMs: nextAvgLatency,
         connectTimeMs: nextConnectTime,
         successCount: prev.successCount + (input.success ? 1 : 0),
@@ -233,9 +276,12 @@ export class AtomicJsonStorage {
         id,
         carrierId: input.carrierId,
         city: input.city,
+        nickname: input.nickname,
+        country,
         protocol: input.protocol,
         port: input.port,
         assignedIp: input.assignedIp || '',
+        seenIps: appendUniqueIp([], input.assignedIp),
         avgLatencyMs:
           input.success && typeof input.avgLatencyMs === 'number'
             ? Math.round(input.avgLatencyMs)
@@ -258,6 +304,34 @@ export class AtomicJsonStorage {
     return this.state.history;
   }
 
+  public async recordRotatedIp(
+    carrierId: CarrierId,
+    city: string,
+    protocol: WindscribeProtocol,
+    port: number,
+    newIp: string
+  ): Promise<ServerHistoryRecord[]> {
+    if (!newIp.trim() || !city.trim()) return this.state.history;
+    const id = buildRecordId(carrierId, city, protocol, port);
+    const idx = this.state.history.findIndex((r) => r.id === id);
+    if (idx >= 0) {
+      const prev = this.state.history[idx];
+      const updated: ServerHistoryRecord = {
+        ...prev,
+        assignedIp: newIp.trim(),
+        seenIps: appendUniqueIp(prev.seenIps, newIp),
+        lastTestedAt: new Date().toISOString(),
+      };
+      this.state.history = [
+        ...this.state.history.slice(0, idx),
+        updated,
+        ...this.state.history.slice(idx + 1),
+      ];
+      await this.persist();
+    }
+    return this.state.history;
+  }
+
   public async recordFeedback(input: {
     carrierId: CarrierId;
     city: string;
@@ -275,6 +349,7 @@ export class AtomicJsonStorage {
       const updated: ServerHistoryRecord = {
         ...prev,
         assignedIp: input.assignedIp || prev.assignedIp,
+        seenIps: appendUniqueIp(prev.seenIps, input.assignedIp || prev.assignedIp),
         thumbsUpCount: prev.thumbsUpCount + (input.positive ? 1 : 0),
         thumbsDownCount: prev.thumbsDownCount + (input.positive ? 0 : 1),
         lastSuccessAt: input.positive ? now : prev.lastSuccessAt,
@@ -290,9 +365,11 @@ export class AtomicJsonStorage {
         id,
         carrierId: input.carrierId,
         city: input.city,
+        country: classifyLocationCountry('', input.city),
         protocol: input.protocol,
         port: input.port,
         assignedIp: input.assignedIp || '',
+        seenIps: appendUniqueIp([], input.assignedIp),
         avgLatencyMs: null,
         connectTimeMs: null,
         successCount: input.positive ? 1 : 0,
@@ -322,6 +399,7 @@ export class AtomicJsonStorage {
       const updated = {
         ...this.state.history[idx],
         assignedIp: assignedIp || this.state.history[idx].assignedIp,
+        seenIps: appendUniqueIp(this.state.history[idx].seenIps, assignedIp),
         isFavoriteIp: true,
       };
       this.state.history = [
@@ -387,7 +465,12 @@ export class AtomicJsonStorage {
           incoming.protocol,
           incoming.port
         );
-        byId.set(id, { ...incoming, id });
+        byId.set(id, {
+          ...incoming,
+          id,
+          country: incoming.country ?? classifyLocationCountry('', incoming.city),
+          seenIps: appendUniqueIp(incoming.seenIps, incoming.assignedIp),
+        });
       }
     }
 

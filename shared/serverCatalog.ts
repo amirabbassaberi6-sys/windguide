@@ -1,0 +1,219 @@
+import { CountryFilterId, WindscribeLocation } from './types';
+
+export interface PriorityCountryMeta {
+  id: Exclude<CountryFilterId, 'all' | 'top5'>;
+  nameFa: string;
+  nameEn: string;
+  code: string;
+}
+
+export const PRIORITY_COUNTRIES: PriorityCountryMeta[] = [
+  { id: 'us', nameFa: 'آمریکا', nameEn: 'United States', code: 'US' },
+  { id: 'de', nameFa: 'آلمان', nameEn: 'Germany', code: 'DE' },
+  { id: 'nl', nameFa: 'هلند', nameEn: 'Netherlands', code: 'NL' },
+  { id: 'jp', nameFa: 'ژاپن', nameEn: 'Japan', code: 'JP' },
+  { id: 'uk', nameFa: 'انگلیس', nameEn: 'United Kingdom', code: 'GB' },
+];
+
+export const TOP5_COUNTRY_IDS: Array<Exclude<CountryFilterId, 'all' | 'top5' | 'other'>> = [
+  'us',
+  'de',
+  'nl',
+  'jp',
+  'uk',
+];
+
+const US_CITY_HINTS = new Set([
+  'ashburn',
+  'atlanta',
+  'bend',
+  'boston',
+  'buffalo',
+  'charlotte',
+  'chicago',
+  'cleveland',
+  'dallas',
+  'denver',
+  'detroit',
+  'houston',
+  'kansas city',
+  'las vegas',
+  'los angeles',
+  'louisville',
+  'miami',
+  'new jersey',
+  'new orleans',
+  'new york',
+  'orlando',
+  'philadelphia',
+  'phoenix',
+  'portland',
+  'raleigh',
+  'salt lake city',
+  'san francisco',
+  'san jose',
+  'santa clara',
+  'seattle',
+  'south bend',
+  'tampa',
+  'washington dc',
+]);
+
+const DE_CITY_HINTS = new Set(['frankfurt', 'berlin', 'munich', 'dusseldorf', 'hamburg']);
+const NL_CITY_HINTS = new Set(['amsterdam', 'rotterdam', 'the hague']);
+const JP_CITY_HINTS = new Set(['tokyo', 'osaka']);
+const UK_CITY_HINTS = new Set(['london', 'manchester', 'edinburgh', 'glasgow']);
+
+export function classifyLocationCountry(
+  region: string,
+  city: string
+): Exclude<CountryFilterId, 'all' | 'top5'> {
+  const r = region.trim().toLowerCase();
+  const c = city.trim().toLowerCase();
+
+  if (
+    r.startsWith('us ') ||
+    r === 'us' ||
+    r.includes('united states') ||
+    r.includes('usa') ||
+    US_CITY_HINTS.has(c)
+  ) {
+    return 'us';
+  }
+  if (r.includes('germany') || r === 'de' || DE_CITY_HINTS.has(c)) {
+    return 'de';
+  }
+  if (r.includes('netherlands') || r.includes('holland') || r === 'nl' || NL_CITY_HINTS.has(c)) {
+    return 'nl';
+  }
+  if (r.includes('japan') || r === 'jp' || JP_CITY_HINTS.has(c)) {
+    return 'jp';
+  }
+  if (
+    r.includes('united kingdom') ||
+    r === 'uk' ||
+    r === 'gb' ||
+    r.includes('england') ||
+    r.includes('britain') ||
+    UK_CITY_HINTS.has(c)
+  ) {
+    return 'uk';
+  }
+
+  return 'other';
+}
+
+export function getCountryLabelFa(country: Exclude<CountryFilterId, 'all' | 'top5'>): string {
+  const found = PRIORITY_COUNTRIES.find((c) => c.id === country);
+  return found ? found.nameFa : 'سایر کشورها';
+}
+
+export function matchesCountryFilter(
+  country: Exclude<CountryFilterId, 'all' | 'top5'>,
+  filter: CountryFilterId
+): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'top5') return country !== 'other';
+  return country === filter;
+}
+
+/**
+ * Real Windscribe city catalog across USA, Germany, Netherlands, Japan, UK, and key regional hubs.
+ * Used ONLY as a clean fallback if the user's installed windscribe-cli is an older version
+ * that does not print locations to stdout. Newer Windscribe Desktop CLI always overrides this
+ * dynamically with 100% live output from `windscribe-cli locations`.
+ */
+const FALLBACK_CATALOG_SEEDS: Array<{
+  region: string;
+  city: string;
+  nickname: string;
+  isProOnly: boolean;
+}> = [
+  // United States (US East / Central / West)
+  { region: 'US East', city: 'New York', nickname: 'Empire', isProOnly: false },
+  { region: 'US East', city: 'New York', nickname: 'Grand Central', isProOnly: true },
+  { region: 'US East', city: 'New York', nickname: 'Gotham', isProOnly: true },
+  { region: 'US East', city: 'Washington DC', nickname: 'Precedent', isProOnly: false },
+  { region: 'US East', city: 'Miami', nickname: 'Snow', isProOnly: false },
+  { region: 'US East', city: 'Miami', nickname: 'Vice', isProOnly: false },
+  { region: 'US East', city: 'Chicago', nickname: 'The L', isProOnly: false },
+  { region: 'US East', city: 'Chicago', nickname: 'Bulls', isProOnly: true },
+  { region: 'US East', city: 'Boston', nickname: 'MIT', isProOnly: true },
+  { region: 'US East', city: 'New Jersey', nickname: 'Situation', isProOnly: true },
+  { region: 'US East', city: 'Philadelphia', nickname: 'Fresh Prince', isProOnly: true },
+  { region: 'US East', city: 'Charlotte', nickname: 'Earnhardt', isProOnly: true },
+  { region: 'US East', city: 'Orlando', nickname: 'Tofu Driver', isProOnly: true },
+  { region: 'US East', city: 'Detroit', nickname: 'Coney Dog', isProOnly: true },
+  { region: 'US East', city: 'Buffalo', nickname: 'Bill', isProOnly: true },
+  { region: 'US East', city: 'Ashburn', nickname: 'Cloud City', isProOnly: true },
+  { region: 'US East', city: 'Raleigh', nickname: 'Belt Buckle', isProOnly: true },
+  { region: 'US East', city: 'Tampa', nickname: 'Cuban Sandwich', isProOnly: true },
+  { region: 'US Central', city: 'Atlanta', nickname: 'Mountain', isProOnly: false },
+  { region: 'US Central', city: 'Atlanta', nickname: 'Piedmont', isProOnly: true },
+  { region: 'US Central', city: 'Dallas', nickname: 'Ranch', isProOnly: false },
+  { region: 'US Central', city: 'Dallas', nickname: 'BBQ', isProOnly: true },
+  { region: 'US Central', city: 'Denver', nickname: 'Nuggets', isProOnly: true },
+  { region: 'US Central', city: 'Kansas City', nickname: 'Barbecue', isProOnly: true },
+  { region: 'US Central', city: 'Salt Lake City', nickname: 'Temple Sqr', isProOnly: true },
+  { region: 'US Central', city: 'New Orleans', nickname: 'Big Easy', isProOnly: true },
+  { region: 'US Central', city: 'South Bend', nickname: 'Hawkins', isProOnly: true },
+  { region: 'US West', city: 'Los Angeles', nickname: 'Dogg', isProOnly: false },
+  { region: 'US West', city: 'Los Angeles', nickname: 'Pac', isProOnly: true },
+  { region: 'US West', city: 'Seattle', nickname: 'Cobain', isProOnly: false },
+  { region: 'US West', city: 'Seattle', nickname: 'Hendrix', isProOnly: true },
+  { region: 'US West', city: 'San Francisco', nickname: 'Sanitation', isProOnly: true },
+  { region: 'US West', city: 'San Jose', nickname: 'Santana', isProOnly: true },
+  { region: 'US West', city: 'Santa Clara', nickname: 'Silicon', isProOnly: true },
+  { region: 'US West', city: 'Phoenix', nickname: 'Floatie', isProOnly: true },
+  { region: 'US West', city: 'Las Vegas', nickname: 'Casino', isProOnly: true },
+  { region: 'US West', city: 'Bend', nickname: 'Oregon Trail', isProOnly: true },
+
+  // Germany
+  { region: 'Germany', city: 'Frankfurt', nickname: 'Castle', isProOnly: false },
+  { region: 'Germany', city: 'Frankfurt', nickname: 'Wurstchen', isProOnly: true },
+  { region: 'Germany', city: 'Berlin', nickname: 'Berghain', isProOnly: true },
+
+  // Netherlands
+  { region: 'Netherlands', city: 'Amsterdam', nickname: 'Canal', isProOnly: false },
+  { region: 'Netherlands', city: 'Amsterdam', nickname: 'Red Light', isProOnly: false },
+  { region: 'Netherlands', city: 'Amsterdam', nickname: 'Tulip', isProOnly: true },
+
+  // Japan
+  { region: 'Japan', city: 'Tokyo', nickname: 'Drift', isProOnly: true },
+  { region: 'Japan', city: 'Tokyo', nickname: 'Wabi', isProOnly: true },
+  { region: 'Japan', city: 'Osaka', nickname: 'Umeda', isProOnly: true },
+
+  // United Kingdom
+  { region: 'United Kingdom', city: 'London', nickname: 'Crumpets', isProOnly: false },
+  { region: 'United Kingdom', city: 'London', nickname: 'Custard', isProOnly: false },
+  { region: 'United Kingdom', city: 'London', nickname: 'Biscuits', isProOnly: true },
+  { region: 'United Kingdom', city: 'Manchester', nickname: 'City', isProOnly: true },
+  { region: 'United Kingdom', city: 'Edinburgh', nickname: 'Haggis', isProOnly: true },
+
+  // Additional popular EU/Regional Windscribe cities
+  { region: 'Switzerland', city: 'Zurich', nickname: 'Alphorn', isProOnly: false },
+  { region: 'Switzerland', city: 'Zurich', nickname: 'Lindenhof', isProOnly: true },
+  { region: 'Austria', city: 'Vienna', nickname: 'Hofburg', isProOnly: true },
+  { region: 'France', city: 'Paris', nickname: 'Seine', isProOnly: false },
+  { region: 'Romania', city: 'Bucharest', nickname: 'No Vampires', isProOnly: false },
+  { region: 'Turkey', city: 'Istanbul', nickname: 'Ataturk', isProOnly: false },
+];
+
+export function getFallbackWindscribeLocations(): WindscribeLocation[] {
+  return FALLBACK_CATALOG_SEEDS.map((item) => {
+    const country = classifyLocationCountry(item.region, item.city);
+    return {
+      id: `${item.region}::${item.city}::${item.nickname}`.toLowerCase(),
+      region: item.region,
+      city: item.city,
+      nickname: item.nickname,
+      // In fallback mode connect by city name so older CLI works reliably even if a nickname changed
+      connectTarget: item.city,
+      country,
+      isProOnly: item.isProOnly,
+      isDisabled: false,
+      is10Gbps: false,
+      rawLine: `${item.region} - ${item.city} - ${item.nickname}`,
+    };
+  });
+}
