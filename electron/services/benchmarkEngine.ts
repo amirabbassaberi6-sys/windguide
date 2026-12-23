@@ -33,9 +33,16 @@ function sleep(ms: number): Promise<void> {
 async function runSingleHttpProbe(
   url: string,
   method: 'HEAD' | 'GET',
-  timeoutMs: number
-): Promise<{ ok: boolean; latencyMs: number; status?: number; error?: string }> {
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<{ ok: boolean; latencyMs: number; status?: number; error?: string; aborted?: boolean }> {
+  if (externalSignal?.aborted) {
+    return { ok: false, latencyMs: 0, error: 'Cancelled', aborted: true };
+  }
+
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const start = performance.now();
 
@@ -50,52 +57,78 @@ async function runSingleHttpProbe(
       signal: controller.signal,
     });
     const latencyMs = Math.round(performance.now() - start);
+    await res.body?.cancel().catch(() => undefined);
     const ok = res.status === 204 || (res.status >= 200 && res.status < 300);
     return { ok, latencyMs, status: res.status };
   } catch (err) {
     const latencyMs = Math.round(performance.now() - start);
+    const abortedByCaller = Boolean(externalSignal?.aborted);
     const isAbort = (err as Error)?.name === 'AbortError';
     return {
       ok: false,
       latencyMs,
-      error: isAbort ? `Timeout (${timeoutMs}ms)` : (err as Error)?.message || 'Network error',
+      aborted: abortedByCaller,
+      error: abortedByCaller
+        ? 'Cancelled'
+        : isAbort
+          ? `Timeout (${timeoutMs}ms)`
+          : (err as Error)?.message || 'Network error',
     };
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
 /**
- * Executes 3 real end-to-end HTTP 204 timing probes through the active network/tunnel.
+ * Executes up to 3 real end-to-end HTTP 204 timing probes through the active network/tunnel.
  * Catches blackholed/dead WireGuard handshakes where the CLI reports Connected but no traffic passes.
+ * Supports instant cancellation via AbortSignal and short-circuits dead blackholes after 2 failed rounds.
  */
 export async function verifyTunnelConnectivity(
-  diagnostics: DiagnosticsService
+  diagnostics: DiagnosticsService,
+  options?: { signal?: AbortSignal }
 ): Promise<TunnelProbeResult> {
+  const signal = options?.signal;
   const latencies: number[] = [];
   const errors: string[] = [];
   let endpointUsed = PRIMARY_PROBE_URL;
+  let consecutiveFailures = 0;
 
   for (let i = 1; i <= PROBE_COUNT; i++) {
-    let probe = await runSingleHttpProbe(PRIMARY_PROBE_URL, 'HEAD', PROBE_TIMEOUT_MS);
+    if (signal?.aborted) break;
+
+    let probe = await runSingleHttpProbe(PRIMARY_PROBE_URL, 'HEAD', PROBE_TIMEOUT_MS, signal);
+    if (probe.aborted || signal?.aborted) break;
+
     if (!probe.ok && probe.status === 405) {
-      probe = await runSingleHttpProbe(PRIMARY_PROBE_URL, 'GET', PROBE_TIMEOUT_MS);
+      probe = await runSingleHttpProbe(PRIMARY_PROBE_URL, 'GET', PROBE_TIMEOUT_MS, signal);
+      if (probe.aborted || signal?.aborted) break;
     }
 
     if (probe.ok) {
       latencies.push(probe.latencyMs);
       endpointUsed = PRIMARY_PROBE_URL;
+      consecutiveFailures = 0;
       continue;
     }
 
-    const fallback = await runSingleHttpProbe(FALLBACK_PROBE_URL, 'GET', PROBE_TIMEOUT_MS);
+    const fallback = await runSingleHttpProbe(FALLBACK_PROBE_URL, 'GET', PROBE_TIMEOUT_MS, signal);
+    if (fallback.aborted || signal?.aborted) break;
+
     if (fallback.ok) {
       latencies.push(fallback.latencyMs);
       endpointUsed = FALLBACK_PROBE_URL;
+      consecutiveFailures = 0;
     } else {
+      consecutiveFailures += 1;
       errors.push(
         `Probe #${i}: primary=${probe.error || `HTTP ${probe.status}`}, fallback=${fallback.error || `HTTP ${fallback.status}`}`
       );
+      // If both Cloudflare and Google 204 failed twice consecutively with 0 passes, tunnel is dead/blackholed
+      if (latencies.length === 0 && consecutiveFailures >= 2) {
+        break;
+      }
     }
   }
 
@@ -108,18 +141,20 @@ export async function verifyTunnelConnectivity(
   const maxLatencyMs = ok ? Math.max(...latencies) : null;
   const checkedAt = new Date().toISOString();
 
-  diagnostics.log({
-    source: 'benchmark',
-    level: ok ? 'success' : 'error',
-    title: ok
-      ? `تست عبور ترافیک تونل موفق (${probesPassed}/${PROBE_COUNT} — میانگین ${avgLatencyMs}ms)`
-      : `تست تونل ناموفق (0/${PROBE_COUNT} — احتمال Blackhole)`,
-    command: `HTTP 204 Probe → ${endpointUsed}`,
-    durationMs: avgLatencyMs ?? undefined,
-    detail: ok
-      ? `نمونه‌ها: ${latencies.map((l) => `${l}ms`).join(' ، ')} (کمترین: ${minLatencyMs}ms، بیشترین: ${maxLatencyMs}ms)`
-      : errors.join('\n'),
-  });
+  if (!signal?.aborted) {
+    diagnostics.log({
+      source: 'benchmark',
+      level: ok ? 'success' : 'error',
+      title: ok
+        ? `تست عبور ترافیک تونل موفق (${probesPassed}/${PROBE_COUNT} — میانگین ${avgLatencyMs}ms)`
+        : `تست تونل ناموفق (0/${PROBE_COUNT} — احتمال Blackhole)`,
+      command: `HTTP 204 Probe → ${endpointUsed}`,
+      durationMs: avgLatencyMs ?? undefined,
+      detail: ok
+        ? `نمونه‌ها: ${latencies.map((l) => `${l}ms`).join(' ، ')} (کمترین: ${minLatencyMs}ms، بیشترین: ${maxLatencyMs}ms)`
+        : errors.join('\n'),
+    });
+  }
 
   return {
     ok,
@@ -156,6 +191,7 @@ export class BenchmarkEngine {
 
   private currentProgress: BenchmarkProgress | null = null;
   private cancelRequested = false;
+  private activeProbeAbort: AbortController | null = null;
   private running = false;
 
   constructor(
@@ -218,6 +254,7 @@ export class BenchmarkEngine {
   public requestCancel(): void {
     if (!this.running || !this.currentProgress) return;
     this.cancelRequested = true;
+    this.activeProbeAbort?.abort();
     this.diagnostics.log({
       source: 'benchmark',
       level: 'warn',
@@ -265,7 +302,12 @@ export class BenchmarkEngine {
 
     const tryPush = (item: PlannedCandidate) => {
       if (chosen.length >= limit) return;
-      if (lockedSet.has(item.city.toLowerCase())) return;
+      if (
+        lockedSet.has(item.city.toLowerCase()) ||
+        lockedSet.has(item.connectTarget.toLowerCase())
+      ) {
+        return;
+      }
       const key = `${item.connectTarget.toLowerCase()}::${item.protocol}:${item.port}`;
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
@@ -281,6 +323,7 @@ export class BenchmarkEngine {
           r.carrierId === carrierId &&
           r.successCount > 0 &&
           !lockedSet.has(r.city.toLowerCase()) &&
+          (!r.nickname || !lockedSet.has(r.nickname.toLowerCase())) &&
           matchesCountryFilter(c, countryScope)
         );
       })
@@ -410,13 +453,22 @@ export class BenchmarkEngine {
       });
 
     if (candidateEntries.length === 0) {
-      candidateEntries.push(
+      const defaults: Array<{
+        city: string;
+        connectTarget: string;
+        country: Exclude<CountryFilterId, 'all' | 'top5'>;
+      }> = [
         { city: 'Frankfurt', connectTarget: 'Frankfurt', country: 'de' },
         { city: 'Amsterdam', connectTarget: 'Amsterdam', country: 'nl' },
         { city: 'London', connectTarget: 'London', country: 'uk' },
         { city: 'New York', connectTarget: 'New York', country: 'us' },
-        { city: 'Tokyo', connectTarget: 'Tokyo', country: 'jp' }
-      );
+        { city: 'Tokyo', connectTarget: 'Tokyo', country: 'jp' },
+      ];
+      for (const d of defaults) {
+        if (!lockedSet.has(d.city.toLowerCase())) {
+          candidateEntries.push(d);
+        }
+      }
     }
 
     if (candidateEntries[0]) {
@@ -619,7 +671,7 @@ export class BenchmarkEngine {
           continue;
         }
 
-        // Step 3: Real End-to-End Tunnel Verification (wait 1s settle + 3 real 204 HTTP probes)
+        // Step 3: Real End-to-End Tunnel Verification (wait 1s settle + abortable 204 HTTP probes)
         cand.status = 'verifying_tunnel';
         cand.assignedIp = connectOutcome.status.assignedIp;
         progress.phaseTextFa = `[${i + 1}/${candidates.length}] تست واقعی عبور ترافیک تونل روی ${displayName}...`;
@@ -634,7 +686,24 @@ export class BenchmarkEngine {
           continue;
         }
 
-        const probe = await verifyTunnelConnectivity(this.diagnostics);
+        const probeAbort = new AbortController();
+        this.activeProbeAbort = probeAbort;
+        let probe: TunnelProbeResult;
+        try {
+          probe = await verifyTunnelConnectivity(this.diagnostics, { signal: probeAbort.signal });
+        } finally {
+          if (this.activeProbeAbort === probeAbort) {
+            this.activeProbeAbort = null;
+          }
+        }
+
+        if (this.cancelRequested) {
+          cand.status = 'cancelled';
+          this.emitProgress(progress);
+          await this.cli.disconnect(5000);
+          continue;
+        }
+
         cand.probesPassed = probe.probesPassed;
         cand.probesTotal = probe.probesTotal;
         cand.avgLatencyMs = probe.avgLatencyMs;
@@ -716,6 +785,14 @@ export class BenchmarkEngine {
           if (finalConnect.ok) {
             if (finalConnect.status.assignedIp) {
               winner.assignedIp = finalConnect.status.assignedIp;
+              await this.storage.recordRotatedIp(
+                carrierId,
+                winner.city,
+                winner.protocol,
+                winner.port,
+                finalConnect.status.assignedIp
+              );
+              this.notifyHistoryChanged();
             }
             progress.phaseTextFa = `اسکن تکمیل شد — متصل به برنده: ${winLabel} (${winner.protocol}:${winner.port}) با پینگ ${winner.avgLatencyMs}ms`;
           } else {
@@ -744,6 +821,7 @@ export class BenchmarkEngine {
 
       return this.currentProgress!;
     } finally {
+      this.activeProbeAbort = null;
       this.running = false;
       this.cancelRequested = false;
     }

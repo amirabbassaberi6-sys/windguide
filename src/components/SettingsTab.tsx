@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -82,6 +82,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [showTokenPanel, setShowTokenPanel] = useState(false);
   const [savingToken, setSavingToken] = useState(false);
 
+  const [timeoutDraft, setTimeoutDraft] = useState(String(settings.scanConnectTimeoutSec));
+  const [quickDraft, setQuickDraft] = useState(String(settings.quickScanCount));
+  const [deepDraft, setDeepDraft] = useState(String(settings.deepScanCount));
+
   const [selectedCarrier, setSelectedCarrier] = useState<CarrierId>('hamrah_aval');
   const [newCityInput, setNewCityInput] = useState('');
   const [newProto, setNewProto] = useState<WindscribeProtocol>('wireguard');
@@ -90,6 +94,26 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [loadingPorts, setLoadingPorts] = useState(false);
 
   const [confirmReset, setConfirmReset] = useState(false);
+
+  useEffect(() => {
+    setCliPathDraft(settings.cliPath);
+  }, [settings.cliPath]);
+
+  useEffect(() => {
+    setRepoDraft(settings.updateRepo);
+  }, [settings.updateRepo]);
+
+  useEffect(() => {
+    setTimeoutDraft(String(settings.scanConnectTimeoutSec));
+  }, [settings.scanConnectTimeoutSec]);
+
+  useEffect(() => {
+    setQuickDraft(String(settings.quickScanCount));
+  }, [settings.quickScanCount]);
+
+  useEffect(() => {
+    setDeepDraft(String(settings.deepScanCount));
+  }, [settings.deepScanCount]);
 
   const activeProfile = settings.carrierProfiles[selectedCarrier];
 
@@ -227,8 +251,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const handleSaveRepo = async () => {
     const clean = repoDraft.trim();
-    if (clean.includes('/')) {
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(clean)) {
       await onUpdateSettings({ updateRepo: clean });
+    } else {
+      setRepoDraft(settings.updateRepo);
+    }
+  };
+
+  const commitScanNumber = (
+    field: 'scanConnectTimeoutSec' | 'quickScanCount' | 'deepScanCount',
+    raw: string,
+    min: number,
+    max: number,
+    setter: (v: string) => void
+  ) => {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isNaN(parsed)) {
+      setter(String(settings[field]));
+      return;
+    }
+    const clamped = Math.max(min, Math.min(max, parsed));
+    setter(String(clamped));
+    if (clamped !== settings[field]) {
+      void onUpdateSettings({ [field]: clamped });
     }
   };
 
@@ -701,11 +746,21 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="number"
                 min={8}
                 max={30}
-                value={settings.scanConnectTimeoutSec}
+                value={timeoutDraft}
                 onChange={(e) => {
-                  const val = Number.parseInt(e.target.value, 10);
-                  if (val >= 8 && val <= 30) {
-                    void onUpdateSettings({ scanConnectTimeoutSec: val });
+                  const v = e.target.value;
+                  setTimeoutDraft(v);
+                  const num = Number.parseInt(v, 10);
+                  if (num >= 8 && num <= 30 && String(num) === v.trim()) {
+                    void onUpdateSettings({ scanConnectTimeoutSec: num });
+                  }
+                }}
+                onBlur={() =>
+                  commitScanNumber('scanConnectTimeoutSec', timeoutDraft, 8, 30, setTimeoutDraft)
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitScanNumber('scanConnectTimeoutSec', timeoutDraft, 8, 30, setTimeoutDraft);
                   }
                 }}
                 className="fluent-input w-full font-mono-ltr text-center text-xs"
@@ -720,11 +775,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="number"
                 min={1}
                 max={15}
-                value={settings.quickScanCount}
+                value={quickDraft}
                 onChange={(e) => {
-                  const val = Number.parseInt(e.target.value, 10);
-                  if (val >= 1 && val <= 15) {
-                    void onUpdateSettings({ quickScanCount: val });
+                  const v = e.target.value;
+                  setQuickDraft(v);
+                  const num = Number.parseInt(v, 10);
+                  if (num >= 1 && num <= 15 && String(num) === v.trim()) {
+                    void onUpdateSettings({ quickScanCount: num });
+                  }
+                }}
+                onBlur={() => commitScanNumber('quickScanCount', quickDraft, 1, 15, setQuickDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitScanNumber('quickScanCount', quickDraft, 1, 15, setQuickDraft);
                   }
                 }}
                 className="fluent-input w-full font-mono-ltr text-center text-xs"
@@ -739,11 +802,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 type="number"
                 min={2}
                 max={30}
-                value={settings.deepScanCount}
+                value={deepDraft}
                 onChange={(e) => {
-                  const val = Number.parseInt(e.target.value, 10);
-                  if (val >= 2 && val <= 30) {
-                    void onUpdateSettings({ deepScanCount: val });
+                  const v = e.target.value;
+                  setDeepDraft(v);
+                  const num = Number.parseInt(v, 10);
+                  if (num >= 2 && num <= 30 && String(num) === v.trim()) {
+                    void onUpdateSettings({ deepScanCount: num });
+                  }
+                }}
+                onBlur={() => commitScanNumber('deepScanCount', deepDraft, 2, 30, setDeepDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitScanNumber('deepScanCount', deepDraft, 2, 30, setDeepDraft);
                   }
                 }}
                 className="fluent-input w-full font-mono-ltr text-center text-xs"

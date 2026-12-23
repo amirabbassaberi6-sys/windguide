@@ -410,7 +410,7 @@ export interface WindGuideApi {
       proLockedCities: string[];
     }) => void
   ) => () => void;
-  onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult) => void) => () => void;
+  onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult | null) => void) => () => void;
   onUpdaterStatus: (cb: (status: UpdaterStatus) => void) => () => void;
 }
 

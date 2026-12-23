@@ -39,6 +39,8 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let statusPollTimer: NodeJS.Timeout | null = null;
+let statusPollInFlight = false;
+let quickConnectInFlight = false;
 let autoUpdateTimer: NodeJS.Timeout | null = null;
 let lastTunnelProbe: TunnelProbeResult | null = null;
 
@@ -121,7 +123,7 @@ function updateTrayDisplay(): void {
     vpnLabel = 'در حال اسکن هوشمند...';
   } else if (isConnected) {
     vpnLabel = `متصل${vpn?.city ? ` (${vpn.city})` : ''}`;
-  } else if (vpn?.state === 'connecting') {
+  } else if (vpn?.state === 'connecting' || quickConnectInFlight) {
     vpnLabel = 'در حال اتصال...';
   } else if (vpn && !vpn.cliInstalled) {
     vpnLabel = 'Windscribe CLI یافت نشد';
@@ -140,15 +142,16 @@ function updateTrayDisplay(): void {
       label: isConnected
         ? 'قطع اتصال VPN'
         : `اتصال سریع به ${rec.city} (${rec.protocol}:${rec.port})`,
-      enabled: !benchmarkEngine.isRunning(),
+      enabled: !benchmarkEngine.isRunning() && !quickConnectInFlight,
       click: () => {
         void (async () => {
           if (isConnected) {
-            const st = await cliService.disconnect();
-            sendToRenderer('event:status-updated', st);
-            updateTrayDisplay();
+            await performDisconnect();
           } else {
-            await performQuickConnect(rec.city, rec.protocol, rec.port);
+            await performQuickConnect(rec.city, rec.protocol, rec.port, {
+              connectTarget: rec.nickname || rec.city,
+              nickname: rec.nickname,
+            });
           }
         })();
       },
@@ -193,102 +196,143 @@ function updateTrayDisplay(): void {
   tray.setContextMenu(contextMenu);
 }
 
+async function performDisconnect(): Promise<WindscribeStatus> {
+  const status = await cliService.disconnect(5000);
+  lastTunnelProbe = null;
+  sendToRenderer('event:tunnel-probe-updated', null);
+  sendToRenderer('event:status-updated', status);
+  updateTrayDisplay();
+  if (status.state === 'disconnected') {
+    void carrierDetector.detect({
+      force: true,
+      reason: 'interface_change',
+      knownVpnStatus: status,
+    });
+  }
+  return status;
+}
+
 async function performQuickConnect(
   city: string,
   protocol: WindscribeProtocol,
   port: number,
   options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
 ): Promise<ConnectResult> {
-  const settings = storage.getSettings();
-  const carrierId = carrierDetector.getCurrent().carrierId;
-  const target = (options?.connectTarget || city).trim();
-  const country = classifyLocationCountry('', city);
-
-  // Ensure clean disconnected pre-state if already connected to another server
-  const beforeStatus = await cliService.getStatus({ quietLog: true });
-  if (
-    beforeStatus.state === 'connected' ||
-    beforeStatus.state === 'connected_unverified' ||
-    beforeStatus.state === 'connecting'
-  ) {
-    await cliService.disconnect(5000);
-  }
-
-  const outcome = await cliService.connect(target, protocol, port, {
-    timeoutMs: Math.max(settings.scanConnectTimeoutSec * 1000, 14_000),
-    isStatic: options?.isStatic,
-  });
-
-  if (outcome.proLocked) {
-    await storage.markCityProLocked(target);
-    broadcastHistoryAndRecommendation();
-    sendToRenderer('event:status-updated', outcome.status);
-    updateTrayDisplay();
+  if (quickConnectInFlight || benchmarkEngine.isRunning()) {
+    const currentStatus =
+      cliService.getLastStatus() ?? (await cliService.getStatus({ quietLog: true }));
     return {
       ok: false,
-      status: outcome.status,
-      proLocked: true,
-      connectTimeMs: outcome.connectTimeMs,
-      errorFa: outcome.errorFa,
+      status: currentStatus,
+      connectTimeMs: 0,
+      errorFa: benchmarkEngine.isRunning()
+        ? 'اسکن هوشمند در حال اجرا است؛ لطفاً ابتدا آن را متوقف کنید یا تا پایان صبر نمایید.'
+        : 'عملیات اتصال قبلی هم‌اکنون در حال انجام است.',
     };
   }
 
-  if (!outcome.ok) {
+  quickConnectInFlight = true;
+  updateTrayDisplay();
+
+  try {
+    const settings = storage.getSettings();
+    const carrierId = carrierDetector.getCurrent().carrierId;
+    const target = (options?.connectTarget || city).trim();
+    const country = classifyLocationCountry('', city);
+
+    // Clear stale tunnel probe before initiating a new connection
+    lastTunnelProbe = null;
+    sendToRenderer('event:tunnel-probe-updated', null);
+
+    // Ensure clean disconnected pre-state if already connected to another server
+    const beforeStatus = await cliService.getStatus({ quietLog: true });
+    if (
+      beforeStatus.state === 'connected' ||
+      beforeStatus.state === 'connected_unverified' ||
+      beforeStatus.state === 'connecting'
+    ) {
+      await cliService.disconnect(5000);
+    }
+
+    const outcome = await cliService.connect(target, protocol, port, {
+      timeoutMs: Math.max(settings.scanConnectTimeoutSec * 1000, 14_000),
+      isStatic: options?.isStatic,
+    });
+
+    if (outcome.proLocked) {
+      await storage.markCityProLocked(target);
+      broadcastHistoryAndRecommendation();
+      sendToRenderer('event:status-updated', outcome.status);
+      updateTrayDisplay();
+      return {
+        ok: false,
+        status: outcome.status,
+        proLocked: true,
+        connectTimeMs: outcome.connectTimeMs,
+        errorFa: outcome.errorFa,
+      };
+    }
+
+    if (!outcome.ok) {
+      await storage.recordAttempt({
+        carrierId,
+        city,
+        nickname: options?.nickname,
+        country,
+        protocol,
+        port,
+        success: false,
+        connectTimeMs: outcome.connectTimeMs,
+      });
+      broadcastHistoryAndRecommendation();
+      sendToRenderer('event:status-updated', outcome.status);
+      updateTrayDisplay();
+      return {
+        ok: false,
+        status: outcome.status,
+        connectTimeMs: outcome.connectTimeMs,
+        errorFa: outcome.errorFa,
+      };
+    }
+
+    // Wait briefly for routing to settle, then execute real 204 tunnel probe
+    await new Promise((r) => setTimeout(r, 900));
+    const probe = await verifyTunnelConnectivity(diagnostics);
+    lastTunnelProbe = probe;
+    sendToRenderer('event:tunnel-probe-updated', probe);
+
+    const freshStatus = await cliService.getStatus({ quietLog: true });
+    sendToRenderer('event:status-updated', freshStatus);
+
     await storage.recordAttempt({
       carrierId,
-      city,
-      nickname: options?.nickname,
+      city: freshStatus.city || city,
+      nickname: options?.nickname || freshStatus.nickname || undefined,
       country,
       protocol,
       port,
-      success: false,
+      success: probe.ok,
+      assignedIp: freshStatus.assignedIp,
+      avgLatencyMs: probe.avgLatencyMs,
       connectTimeMs: outcome.connectTimeMs,
     });
+
     broadcastHistoryAndRecommendation();
-    sendToRenderer('event:status-updated', outcome.status);
     updateTrayDisplay();
+
     return {
-      ok: false,
-      status: outcome.status,
+      ok: probe.ok,
+      status: freshStatus,
+      tunnelProbe: probe,
       connectTimeMs: outcome.connectTimeMs,
-      errorFa: outcome.errorFa,
+      errorFa: probe.ok
+        ? undefined
+        : 'VPN متصل شد اما تست واقعی عبور اینترنت (204) ناموفق بود. پروتکل یا سرور دیگری امتحان کنید.',
     };
+  } finally {
+    quickConnectInFlight = false;
+    updateTrayDisplay();
   }
-
-  // Wait briefly for routing to settle, then execute real 204 tunnel probe
-  await new Promise((r) => setTimeout(r, 900));
-  const probe = await verifyTunnelConnectivity(diagnostics);
-  lastTunnelProbe = probe;
-  sendToRenderer('event:tunnel-probe-updated', probe);
-
-  const freshStatus = await cliService.getStatus({ quietLog: true });
-  sendToRenderer('event:status-updated', freshStatus);
-
-  await storage.recordAttempt({
-    carrierId,
-    city: freshStatus.city || city,
-    nickname: options?.nickname || freshStatus.nickname || undefined,
-    country,
-    protocol,
-    port,
-    success: probe.ok,
-    assignedIp: freshStatus.assignedIp,
-    avgLatencyMs: probe.avgLatencyMs,
-    connectTimeMs: outcome.connectTimeMs,
-  });
-
-  broadcastHistoryAndRecommendation();
-  updateTrayDisplay();
-
-  return {
-    ok: probe.ok,
-    status: freshStatus,
-    tunnelProbe: probe,
-    connectTimeMs: outcome.connectTimeMs,
-    errorFa: probe.ok
-      ? undefined
-      : 'VPN متصل شد اما تست واقعی عبور اینترنت (204) ناموفق بود. پروتکل یا سرور دیگری امتحان کنید.',
-  };
 }
 
 function createMainWindow(): void {
@@ -312,6 +356,16 @@ function createMainWindow(): void {
       sandbox: true,
       spellcheck: false,
     },
+  });
+
+  // Security hardening: deny popups and external navigations inside the app window
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const devUrl = process.env.VITE_DEV_SERVER_URL;
+    const isAllowedDev = Boolean(devUrl && targetUrl.startsWith(devUrl));
+    if (!isAllowedDev && !targetUrl.startsWith('file://')) {
+      event.preventDefault();
+    }
   });
 
   mainWindow.once('ready-to-show', () => {
@@ -358,31 +412,40 @@ function createSystemTray(): void {
 function startStatusPolling(): void {
   if (statusPollTimer) return;
   statusPollTimer = setInterval(() => {
-    if (benchmarkEngine.isRunning()) return;
+    if (statusPollInFlight || benchmarkEngine.isRunning() || quickConnectInFlight) return;
+    statusPollInFlight = true;
     void (async () => {
-      const prev = cliService.getLastStatus();
-      const next = await cliService.getStatus({ quietLog: true });
-      const changed =
-        !prev ||
-        prev.state !== next.state ||
-        prev.assignedIp !== next.assignedIp ||
-        prev.city !== next.city ||
-        prev.cliInstalled !== next.cliInstalled ||
-        prev.loggedIn !== next.loggedIn;
+      try {
+        const prev = cliService.getLastStatus();
+        const next = await cliService.getStatus({ quietLog: true });
+        const changed =
+          !prev ||
+          prev.state !== next.state ||
+          prev.assignedIp !== next.assignedIp ||
+          prev.city !== next.city ||
+          prev.cliInstalled !== next.cliInstalled ||
+          prev.loggedIn !== next.loggedIn;
 
-      if (changed) {
-        sendToRenderer('event:status-updated', next);
-        updateTrayDisplay();
-        // If VPN just transitioned from connected -> disconnected, clear VPN guard seamlessly
-        const wasConnected =
-          prev?.state === 'connected' || prev?.state === 'connected_unverified';
-        if (wasConnected && next.state === 'disconnected') {
-          void carrierDetector.detect({
-            force: true,
-            reason: 'interface_change',
-            knownVpnStatus: next,
-          });
+        if (changed) {
+          sendToRenderer('event:status-updated', next);
+          if (next.state === 'disconnected' && lastTunnelProbe) {
+            lastTunnelProbe = null;
+            sendToRenderer('event:tunnel-probe-updated', null);
+          }
+          updateTrayDisplay();
+          // If VPN just transitioned from connected -> disconnected, clear VPN guard seamlessly
+          const wasConnected =
+            prev?.state === 'connected' || prev?.state === 'connected_unverified';
+          if (wasConnected && next.state === 'disconnected') {
+            void carrierDetector.detect({
+              force: true,
+              reason: 'interface_change',
+              knownVpnStatus: next,
+            });
+          }
         }
+      } finally {
+        statusPollInFlight = false;
       }
     })();
   }, 6000);
@@ -477,18 +540,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('vpn:disconnect', async () => {
-    const status = await cliService.disconnect(5000);
-    lastTunnelProbe = null;
-    sendToRenderer('event:status-updated', status);
-    updateTrayDisplay();
-    if (status.state === 'disconnected') {
-      void carrierDetector.detect({
-        force: true,
-        reason: 'interface_change',
-        knownVpnStatus: status,
-      });
-    }
-    return status;
+    return performDisconnect();
   });
 
   ipcMain.handle('vpn:ip-rotate', async () => {
@@ -546,6 +598,23 @@ function registerIpcHandlers(): void {
       const carrierId = carrierDetector.getCurrent().carrierId;
       const progress = await benchmarkEngine.runBenchmark(carrierId, mode, countryScope);
       const status = await cliService.getStatus({ quietLog: true });
+      const isConnectedAfter =
+        status.state === 'connected' || status.state === 'connected_unverified';
+      if (isConnectedAfter && progress.winner && progress.winner.avgLatencyMs !== null) {
+        lastTunnelProbe = {
+          ok: true,
+          avgLatencyMs: progress.winner.avgLatencyMs,
+          minLatencyMs: progress.winner.avgLatencyMs,
+          maxLatencyMs: progress.winner.avgLatencyMs,
+          probesPassed: progress.winner.probesPassed,
+          probesTotal: progress.winner.probesTotal,
+          endpointUsed: 'https://cp.cloudflare.com/generate_204',
+          checkedAt: progress.finishedAt || new Date().toISOString(),
+        };
+      } else {
+        lastTunnelProbe = null;
+      }
+      sendToRenderer('event:tunnel-probe-updated', lastTunnelProbe);
       sendToRenderer('event:status-updated', status);
       broadcastHistoryAndRecommendation();
       updateTrayDisplay();
@@ -613,7 +682,12 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('settings:test-cli', async (_e, customPath?: string) => {
-    return cliService.testCliConnection(customPath);
+    const result = await cliService.testCliConnection(customPath);
+    if (result.status) {
+      sendToRenderer('event:status-updated', result.status);
+      updateTrayDisplay();
+    }
+    return result;
   });
 
   ipcMain.handle('history:clear-pro-locked', async () => {
@@ -866,6 +940,8 @@ if (!gotSingleInstanceLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    benchmarkEngine?.requestCancel();
+    appUpdater?.cancelDownload();
     carrierDetector?.stopNetworkWatcher();
     if (statusPollTimer) {
       clearInterval(statusPollTimer);

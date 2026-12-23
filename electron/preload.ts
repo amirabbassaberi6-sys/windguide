@@ -82,7 +82,7 @@ const windGuideApi: WindGuideApi = {
       proLockedCities: string[];
     }) => void
   ) => createSubscription('event:history-updated', cb),
-  onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult) => void) =>
+  onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult | null) => void) =>
     createSubscription('event:tunnel-probe-updated', cb),
   onUpdaterStatus: (cb: (status: UpdaterStatus) => void) =>
     createSubscription('event:updater-status', cb),

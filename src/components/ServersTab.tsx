@@ -274,7 +274,7 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                 )}
                 <span>{tab.label}</span>
                 <span
-                  className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono-ltr ${
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-ltr ${
                     active
                       ? 'bg-white/20 text-white'
                       : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-400'
@@ -468,24 +468,24 @@ export const ServersTab: React.FC<ServersTabProps> = ({
                             ({loc.region})
                           </span>
                           {loc.is10Gbps && (
-                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/25 px-1.5 py-0.2 font-mono-ltr text-[10px] font-semibold">
+                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/25 px-1.5 py-0.5 font-mono-ltr text-[10px] font-semibold">
                               <Zap className="w-2.5 h-2.5" />
                               10G
                             </span>
                           )}
                           {loc.isProOnly && (
-                            <span className="rounded bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:border-amber-500/25 px-1.5 py-0.2 font-mono-ltr text-[10px] font-semibold">
+                            <span className="rounded bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:border-amber-500/25 px-1.5 py-0.5 font-mono-ltr text-[10px] font-semibold">
                               Pro
                             </span>
                           )}
                           {isLockedOnAccount && (
-                            <span className="inline-flex items-center gap-0.5 rounded bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300 px-1.5 py-0.2 text-[10px] font-medium">
+                            <span className="inline-flex items-center gap-0.5 rounded bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300 px-1.5 py-0.5 text-[10px] font-medium">
                               <Lock className="w-2.5 h-2.5" />
                               قفل روی اکانت
                             </span>
                           )}
                           {loc.isDisabled && (
-                            <span className="rounded bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400 px-1.5 py-0.2 text-[10px]">
+                            <span className="rounded bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400 px-1.5 py-0.5 text-[10px]">
                               غیرفعال
                             </span>
                           )}

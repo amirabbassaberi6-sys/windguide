@@ -91,6 +91,7 @@ export function getBestRecommendationForCarrier(
         r.carrierId === carrierId &&
         r.successCount > 0 &&
         !lockedSet.has(r.city.toLowerCase()) &&
+        (!r.nickname || !lockedSet.has(r.nickname.toLowerCase())) &&
         (availableCities.length === 0 || availableLowerMap.has(r.city.toLowerCase()))
     )
     .map((record) => {
@@ -109,6 +110,7 @@ export function getBestRecommendationForCarrier(
     return {
       carrierId,
       city: top.record.city,
+      nickname: top.record.nickname,
       protocol: top.record.protocol,
       port: top.record.port,
       assignedIp: top.record.assignedIp,

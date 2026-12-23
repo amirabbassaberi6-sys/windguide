@@ -262,8 +262,8 @@ export class AppUpdaterService {
 
       if (res.status === 404) {
         const msg = token
-          ? `انتشار (Release) یا ریپوزیتوری ${repo} یافت نشد. دسترسی توکن به Contents (Read-only) را بررسی کنید.`
-          : 'ریپوزیتوری خصوصی (Private) است؛ برای بررسی و دانلود مستقیم آپدیت داخل برنامه، یک توکن Read-only گیت‌هاب در بخش تنظیمات آپدیت وارد کنید (یا ریپوزیتوری را Public کنید).';
+          ? `انتشار (Release) یا ریپوزیتوری ${repo} یافت نشد. نام ریپو و دسترسی توکن به Contents (Read-only) را بررسی کنید.`
+          : `انتشار (Release) برای ریپوزیتوری ${repo} یافت نشد. نام ریپو را بررسی کنید (در صورت خصوصی بودن ریپو، توکن Read-only وارد نمایید).`;
 
         this.diagnostics.log({
           source: 'system',
@@ -286,7 +286,7 @@ export class AppUpdaterService {
         const msg =
           res.status === 401
             ? 'توکن گیت‌هاب نامعتبر یا منقضی شده است. لطفاً توکن جدید وارد کنید.'
-            : 'محدودیت نرخ (Rate Limit) یا عدم دسترسی به GitHub API. در صورت خصوصی بودن ریپو، توکن معتبر وارد کنید.';
+            : 'محدودیت نرخ (Rate Limit) یا عدم دسترسی به GitHub API. دقایقی بعد دوباره تلاش کنید یا توکن معتبر وارد نمایید.';
 
         this.diagnostics.log({
           source: 'system',
@@ -362,6 +362,8 @@ export class AppUpdaterService {
         });
       }
 
+      // Sanitize remote asset filename against any path traversal
+      const safeAssetName = path.basename(selected.asset.name);
       const expectedSha256 = extractSha256Digest(selected.asset.digest);
       const updateInfo: AvailableUpdateInfo = {
         version: latestVersion,
@@ -370,7 +372,7 @@ export class AppUpdaterService {
         releaseNotes: (data.body || '').trim(),
         publishedAt: data.published_at || '',
         releaseUrl: data.html_url || `https://github.com/${repo}/releases/tag/${tagName}`,
-        assetName: selected.asset.name,
+        assetName: safeAssetName,
         assetSize: selected.asset.size ?? 0,
         assetApiUrl: selected.asset.url,
         assetDownloadUrl: selected.asset.browser_download_url || selected.asset.url,
@@ -379,7 +381,7 @@ export class AppUpdaterService {
       };
 
       // Check if this exact update file was already downloaded and passes SHA-256 verification
-      const targetPath = path.join(this.userDataDir, 'updates', updateInfo.assetName);
+      const targetPath = path.join(this.userDataDir, 'updates', safeAssetName);
       if (fs.existsSync(targetPath)) {
         try {
           const stat = await fsp.stat(targetPath);
@@ -469,7 +471,8 @@ export class AppUpdaterService {
 
     const updatesDir = path.join(this.userDataDir, 'updates');
     await fsp.mkdir(updatesDir, { recursive: true });
-    const finalPath = path.join(updatesDir, info.assetName);
+    const safeAssetName = path.basename(info.assetName);
+    const finalPath = path.join(updatesDir, safeAssetName);
     const partPath = `${finalPath}.${Date.now()}.part`;
 
     const controller = new AbortController();
@@ -485,22 +488,32 @@ export class AppUpdaterService {
         totalBytes: info.assetSize,
         speedBytesPerSec: 0,
       },
-      messageFa: `در حال دانلود ${info.assetName}...`,
+      messageFa: `در حال دانلود ${safeAssetName}...`,
     });
 
     const token = this.getDecryptedToken();
     const startedAt = Date.now();
+    let stalledOut = false;
+    let stallTimer: NodeJS.Timeout | null = null;
+    const resetStallWatchdog = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stalledOut = true;
+        controller.abort();
+      }, 45_000);
+    };
 
     this.diagnostics.log({
       source: 'system',
       level: 'info',
-      title: `شروع دانلود آپدیت v${info.version} (${info.assetName})`,
+      title: `شروع دانلود آپدیت v${info.version} (${safeAssetName})`,
       command: token ? `GET ${info.assetApiUrl} (Authenticated Asset)` : `GET ${info.assetDownloadUrl}`,
     });
 
     let writeStream: fs.WriteStream | null = null;
 
     try {
+      resetStallWatchdog();
       let response: Response;
       if (token) {
         // GitHub private asset download: request apiUrl with Accept: application/octet-stream + Bearer token,
@@ -551,22 +564,32 @@ export class AppUpdaterService {
 
       const hash = crypto.createHash('sha256');
       writeStream = fs.createWriteStream(partPath);
+      const streamRef = writeStream;
 
       const reader = response.body.getReader();
       let downloadedBytes = 0;
       let lastEmitAt = 0;
 
       while (true) {
+        resetStallWatchdog();
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
 
         const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
         hash.update(buf);
-        if (!writeStream.write(buf)) {
+        if (!streamRef.write(buf)) {
           await new Promise<void>((resolve, reject) => {
-            writeStream!.once('drain', resolve);
-            writeStream!.once('error', reject);
+            const onDrain = () => {
+              streamRef.off('error', onError);
+              resolve();
+            };
+            const onError = (streamErr: Error) => {
+              streamRef.off('drain', onDrain);
+              reject(streamErr);
+            };
+            streamRef.once('drain', onDrain);
+            streamRef.once('error', onError);
           });
         }
 
@@ -590,9 +613,23 @@ export class AppUpdaterService {
         }
       }
 
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+
       await new Promise<void>((resolve, reject) => {
-        writeStream!.end(() => resolve());
-        writeStream!.once('error', reject);
+        const onFinish = () => {
+          streamRef.off('error', onError);
+          resolve();
+        };
+        const onError = (streamErr: Error) => {
+          streamRef.off('finish', onFinish);
+          reject(streamErr);
+        };
+        streamRef.once('finish', onFinish);
+        streamRef.once('error', onError);
+        streamRef.end();
       });
       writeStream = null;
 
@@ -609,7 +646,25 @@ export class AppUpdaterService {
         verifiedSha256 = true;
       }
 
-      await fsp.rename(partPath, finalPath);
+      // Windows-safe replace with retry backoff (handles Defender scan locks on fresh 85MB .exe)
+      await fsp.unlink(finalPath).catch(() => undefined);
+      const renameDelays = [100, 250, 500, 1000];
+      let renameErr: unknown;
+      for (let attempt = 0; attempt <= renameDelays.length; attempt++) {
+        try {
+          await fsp.rename(partPath, finalPath);
+          renameErr = undefined;
+          break;
+        } catch (err) {
+          renameErr = err;
+          if (attempt < renameDelays.length) {
+            await new Promise((r) => setTimeout(r, renameDelays[attempt]));
+          }
+        }
+      }
+      if (renameErr) {
+        throw renameErr;
+      }
 
       const durationMs = Date.now() - startedAt;
       this.diagnostics.log({
@@ -643,7 +698,7 @@ export class AppUpdaterService {
       await fsp.unlink(partPath).catch(() => undefined);
 
       const isAbort = (err as Error)?.name === 'AbortError';
-      if (isAbort) {
+      if (isAbort && !stalledOut) {
         this.diagnostics.log({
           source: 'system',
           level: 'warn',
@@ -656,7 +711,9 @@ export class AppUpdaterService {
         });
       }
 
-      const msg = `خطا در دانلود آپدیت: ${(err as Error).message}`;
+      const msg = stalledOut
+        ? 'دانلود آپدیت به دلیل توقف انتقال داده (۴۵ ثانیه بدون پاسخ) متوقف شد. اتصال اینترنت را بررسی کرده و دوباره تلاش کنید.'
+        : `خطا در دانلود آپدیت: ${(err as Error).message}`;
       this.diagnostics.log({
         source: 'system',
         level: 'error',
@@ -669,6 +726,7 @@ export class AppUpdaterService {
         messageFa: msg,
       });
     } finally {
+      if (stallTimer) clearTimeout(stallTimer);
       if (this.downloadAbort === controller) {
         this.downloadAbort = null;
       }
@@ -709,20 +767,24 @@ export class AppUpdaterService {
 
     try {
       if (this.installMode === 'portable' && this.portableExePath) {
-        // Portable swap: write PowerShell helper to wait for current PID exit, replace portable .exe, and relaunch
+        // Portable swap: write UTF-8 WITH BOM PowerShell helper (critical for Persian/Unicode paths on Win PowerShell 5.1)
+        // Wait for BOTH current Electron PID and outer Portable SFX wrapper PPID before replacing the .exe.
         const scriptPath = path.join(this.userDataDir, 'updates', 'apply-portable-update.ps1');
         const escapePs = (s: string) => s.replace(/'/g, "''");
         const psScript = [
           `$targetPid = ${process.pid}`,
+          `$parentPid = ${process.ppid || 0}`,
           `$sourceExe = '${escapePs(filePath)}'`,
           `$destExe = '${escapePs(this.portableExePath)}'`,
-          'for ($i = 0; $i -lt 40; $i++) {',
-          '  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }',
-          '  Start-Sleep -Milliseconds 500',
+          'for ($i = 0; $i -lt 50; $i++) {',
+          '  $p1 = Get-Process -Id $targetPid -ErrorAction SilentlyContinue',
+          '  $p2 = if ($parentPid -gt 0) { Get-Process -Id $parentPid -ErrorAction SilentlyContinue } else { $null }',
+          '  if (-not $p1 -and -not $p2) { break }',
+          '  Start-Sleep -Milliseconds 400',
           '}',
           'Start-Sleep -Milliseconds 600',
           '$copied = $false',
-          'for ($r = 0; $r -lt 10; $r++) {',
+          'for ($r = 0; $r -lt 20; $r++) {',
           '  try {',
           '    Copy-Item -LiteralPath $sourceExe -Destination $destExe -Force -ErrorAction Stop',
           '    $copied = $true',
@@ -739,7 +801,8 @@ export class AppUpdaterService {
           '}',
         ].join('\r\n');
 
-        await fsp.writeFile(scriptPath, psScript, 'utf-8');
+        // Prepend UTF-8 BOM (\uFEFF) so Windows PowerShell 5.1 parses Persian/Unicode folder paths properly
+        await fsp.writeFile(scriptPath, `\uFEFF${psScript}`, 'utf-8');
 
         const child = spawn(
           'powershell.exe',

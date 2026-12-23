@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   Copy,
@@ -20,7 +20,12 @@ interface RankingsTabProps {
   history: ServerHistoryRecord[];
   proLockedCities: string[];
   busy: boolean;
-  onConnect: (city: string, protocol: WindscribeProtocol, port: number) => void;
+  onConnect: (
+    city: string,
+    protocol: WindscribeProtocol,
+    port: number,
+    options?: { connectTarget?: string; nickname?: string }
+  ) => void;
   onDeleteRecord: (id: string) => void;
   onClearProLocked: () => void;
   onCopyText: (text: string, label: string) => void;
@@ -54,7 +59,14 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
   onGoToDashboard,
 }) => {
   const [filterCarrier, setFilterCarrier] = useState<CarrierId | 'all'>(activeCarrierId);
+  const [userPickedFilter, setUserPickedFilter] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('score');
+
+  useEffect(() => {
+    if (!userPickedFilter) {
+      setFilterCarrier(activeCarrierId);
+    }
+  }, [activeCarrierId, userPickedFilter]);
 
   const countsByCarrier = useMemo(() => {
     const map: Record<string, number> = { all: history.length };
@@ -104,7 +116,10 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
               <button
                 key={cid}
                 type="button"
-                onClick={() => setFilterCarrier(cid)}
+                onClick={() => {
+                  setUserPickedFilter(true);
+                  setFilterCarrier(cid);
+                }}
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium border transition-all flex items-center gap-1.5 ${
                   active
                     ? 'bg-[#2563EB] text-white border-[#2563EB]'
@@ -113,7 +128,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
               >
                 <span>{CARRIER_PRESETS[cid].shortLabel}</span>
                 <span
-                  className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono-ltr ${
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-ltr ${
                     active
                       ? 'bg-white/20 text-white'
                       : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-400'
@@ -126,7 +141,10 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
           })}
           <button
             type="button"
-            onClick={() => setFilterCarrier('all')}
+            onClick={() => {
+              setUserPickedFilter(true);
+              setFilterCarrier('all');
+            }}
             className={`rounded-lg px-3 py-1.5 text-xs font-medium border transition-all flex items-center gap-1.5 ${
               filterCarrier === 'all'
                 ? 'bg-[#2563EB] text-white border-[#2563EB]'
@@ -135,7 +153,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
           >
             <span>همه</span>
             <span
-              className={`rounded-full px-1.5 text-[10px] font-mono-ltr ${
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-ltr ${
                 filterCarrier === 'all'
                   ? 'bg-white/20 text-white'
                   : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-400'
@@ -217,10 +235,15 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                         {index + 1}
                       </td>
                       <td className="px-3 py-3">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-mono-ltr font-bold text-slate-900 dark:text-white">
                             {rec.city}
                           </span>
+                          {rec.nickname && (
+                            <span className="font-mono-ltr text-[10px] text-slate-500 dark:text-slate-400">
+                              ({rec.nickname})
+                            </span>
+                          )}
                           {rec.isFavoriteIp && (
                             <span title="آی‌پی ذخیره‌شده (Favorite)">
                               <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
@@ -256,7 +279,7 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                             {rec.seenIps && rec.seenIps.length > 1 && (
                               <span
                                 title={`همه آی‌پی‌های ثبت‌شده: ${rec.seenIps.join(', ')}`}
-                                className="rounded bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 px-1 py-0.2 font-mono-ltr text-[10px]"
+                                className="rounded bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 px-1 py-0.5 font-mono-ltr text-[10px]"
                               >
                                 +{rec.seenIps.length - 1} IP
                               </span>
@@ -312,7 +335,12 @@ export const RankingsTab: React.FC<RankingsTabProps> = ({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => onConnect(rec.city, rec.protocol, rec.port)}
+                            onClick={() =>
+                              onConnect(rec.city, rec.protocol, rec.port, {
+                                connectTarget: rec.nickname || rec.city,
+                                nickname: rec.nickname,
+                              })
+                            }
                             className="inline-flex items-center gap-1 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-2.5 py-1 text-[11px] font-medium disabled:opacity-40 transition-colors"
                           >
                             <Play className="w-3 h-3" />

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Globe,
@@ -84,7 +84,7 @@ const INITIAL_LOCATIONS: LocationsResult = {
 
 const INITIAL_UPDATER: UpdaterStatus = {
   phase: 'idle',
-  currentVersion: '1.2.1',
+  currentVersion: '1.2.2',
   installMode: 'setup',
   repo: 'amirabbassaberi6-sys/windguide',
   hasSavedToken: false,
@@ -116,17 +116,33 @@ export default function App() {
   const [probingTunnel, setProbingTunnel] = useState(false);
   const [ipActionBusy, setIpActionBusy] = useState<'rotate' | 'fav' | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const pushToast = useCallback((type: ToastItem['type'], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
+    toastTimersRef.current.set(id, timer);
   }, []);
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
   }, []);
 
   useEffect(() => {
@@ -209,11 +225,18 @@ export default function App() {
     };
   }, [pushToast]);
 
-  const handleUpdateSettings = useCallback(async (partial: Partial<AppSettings>) => {
-    if (!window.windGuide) return;
-    const updated = await window.windGuide.updateSettings(partial);
-    setSettings(updated);
-  }, []);
+  const handleUpdateSettings = useCallback(
+    async (partial: Partial<AppSettings>) => {
+      if (!window.windGuide) return;
+      try {
+        const updated = await window.windGuide.updateSettings(partial);
+        setSettings(updated);
+      } catch (err) {
+        pushToast('error', `خطا در ذخیره تنظیمات: ${(err as Error).message}`);
+      }
+    },
+    [pushToast]
+  );
 
   const handleToggleTheme = useCallback(() => {
     void handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' });
@@ -226,12 +249,17 @@ export default function App() {
       const next = await window.windGuide.detectCarrier(true);
       setCarrier(next);
       if (next.vpnGuardActive) {
-        pushToast('info', 'VPN متصل است؛ برای تشخیص دقیق اپراتور ابتدا VPN را قطع کنید.');
+        pushToast(
+          'info',
+          next.vpnGuardMessage || 'VPN یا پروکسی فعال است؛ برای تشخیص دقیق اپراتور ابتدا آن را قطع کنید.'
+        );
       } else if (next.error) {
         pushToast('warn', next.error);
       } else {
         pushToast('success', `شبکه شناسایی شد: ${next.carrierNameFa}`);
       }
+    } catch (err) {
+      pushToast('error', `خطا در تشخیص شبکه: ${(err as Error).message}`);
     } finally {
       setDetectingCarrier(false);
     }
@@ -254,18 +282,27 @@ export default function App() {
           next.warningMessageFa || 'لیست زنده از CLI دریافت نشد؛ کاتالوگ پایه ۵ کشور فعال است.'
         );
       }
+    } catch (err) {
+      pushToast('error', `خطا در بروزرسانی لیست سرورها: ${(err as Error).message}`);
     } finally {
       setRefreshingLocations(false);
     }
   }, [pushToast]);
 
-  const handleSelectManualCarrier = useCallback(async (carrierId: CarrierId | null) => {
-    if (!window.windGuide) return;
-    const next = await window.windGuide.setManualCarrier(carrierId);
-    setCarrier(next);
-    const rec = await window.windGuide.getRecommendation(next.carrierId);
-    setRecommendation(rec);
-  }, []);
+  const handleSelectManualCarrier = useCallback(
+    async (carrierId: CarrierId | null) => {
+      if (!window.windGuide) return;
+      try {
+        const next = await window.windGuide.setManualCarrier(carrierId);
+        setCarrier(next);
+        const rec = await window.windGuide.getRecommendation(next.carrierId);
+        setRecommendation(rec);
+      } catch (err) {
+        pushToast('error', `خطا در تغییر اپراتور: ${(err as Error).message}`);
+      }
+    },
+    [pushToast]
+  );
 
   const handleConnect = useCallback(
     async (
@@ -292,6 +329,8 @@ export default function App() {
         } else {
           pushToast('error', res.errorFa || `اتصال به ${label} ناموفق بود.`);
         }
+      } catch (err) {
+        pushToast('error', `خطا در اتصال به ${label}: ${(err as Error).message}`);
       } finally {
         setConnectingAction(false);
       }
@@ -307,6 +346,8 @@ export default function App() {
       setVpnStatus(st);
       setLastTunnelProbe(null);
       pushToast('info', 'اتصال Windscribe VPN قطع شد.');
+    } catch (err) {
+      pushToast('error', `خطا در قطع اتصال VPN: ${(err as Error).message}`);
     } finally {
       setConnectingAction(false);
     }
@@ -317,13 +358,17 @@ export default function App() {
       if (!window.windGuide) return;
       setActiveTab('dashboard');
       pushToast('info', `اسکن هوشمند (${mode === 'quick' ? 'سریع' : 'عمیق'}) آغاز شد...`);
-      const finalProgress = await window.windGuide.startBenchmark(mode, countryScope);
-      setBenchmark(finalProgress);
-      if (finalProgress.winner) {
-        pushToast(
-          'success',
-          `بهترین سرور یافت شد: ${finalProgress.winner.city} (${finalProgress.winner.avgLatencyMs}ms)`
-        );
+      try {
+        const finalProgress = await window.windGuide.startBenchmark(mode, countryScope);
+        setBenchmark(finalProgress);
+        if (finalProgress.winner) {
+          pushToast(
+            'success',
+            `بهترین سرور یافت شد: ${finalProgress.winner.city} (${finalProgress.winner.avgLatencyMs}ms)`
+          );
+        }
+      } catch (err) {
+        pushToast('error', `خطا در اجرای اسکن هوشمند: ${(err as Error).message}`);
       }
     },
     [pushToast]
@@ -331,7 +376,11 @@ export default function App() {
 
   const handleCancelBenchmark = useCallback(async () => {
     if (!window.windGuide) return;
-    await window.windGuide.cancelBenchmark();
+    try {
+      await window.windGuide.cancelBenchmark();
+    } catch {
+      // ignore cancel race
+    }
   }, []);
 
   const handleProbeTunnel = useCallback(async () => {
@@ -345,6 +394,8 @@ export default function App() {
       } else {
         pushToast('error', 'تست عبور ترافیک ناموفق بود (احتمال قطعی تونل).');
       }
+    } catch (err) {
+      pushToast('error', `خطا در تست تونل: ${(err as Error).message}`);
     } finally {
       setProbingTunnel(false);
     }
@@ -364,6 +415,8 @@ export default function App() {
       } else {
         pushToast('error', res.messageFa);
       }
+    } catch (err) {
+      pushToast('error', `خطا در تعویض آی‌پی: ${(err as Error).message}`);
     } finally {
       setIpActionBusy(null);
     }
@@ -383,6 +436,8 @@ export default function App() {
       } else {
         pushToast('error', res.messageFa);
       }
+    } catch (err) {
+      pushToast('error', `خطا در ذخیره آی‌پی: ${(err as Error).message}`);
     } finally {
       setIpActionBusy(null);
     }
@@ -391,32 +446,36 @@ export default function App() {
   const handleSubmitFeedback = useCallback(
     async (positive: boolean) => {
       if (!window.windGuide) return;
-      const city = vpnStatus.city || recommendation.city;
-      const protocol = (
-        ['wireguard', 'ikev2', 'udp', 'tcp', 'stealth', 'wstunnel'].includes(
-          vpnStatus.protocol.toLowerCase()
-        )
-          ? vpnStatus.protocol.toLowerCase()
-          : recommendation.protocol
-      ) as WindscribeProtocol;
-      const port = vpnStatus.port ?? recommendation.port;
+      try {
+        const city = vpnStatus.city || recommendation.city;
+        const protocol = (
+          ['wireguard', 'ikev2', 'udp', 'tcp', 'stealth', 'wstunnel'].includes(
+            vpnStatus.protocol.toLowerCase()
+          )
+            ? vpnStatus.protocol.toLowerCase()
+            : recommendation.protocol
+        ) as WindscribeProtocol;
+        const port = vpnStatus.port ?? recommendation.port;
 
-      const res = await window.windGuide.submitFeedback({
-        carrierId: carrier.carrierId,
-        city,
-        protocol,
-        port,
-        assignedIp: vpnStatus.assignedIp,
-        positive,
-      });
-      setHistory(res.history);
-      setRecommendation(res.recommendation);
-      pushToast(
-        positive ? 'success' : 'info',
-        positive
-          ? `بازخورد مثبت برای ${city} ثبت شد و امتیاز پایداری ارتقا یافت.`
-          : `بازخورد منفی برای ${city} ثبت شد تا در اولویت‌بندی بعدی لحاظ شود.`
-      );
+        const res = await window.windGuide.submitFeedback({
+          carrierId: carrier.carrierId,
+          city,
+          protocol,
+          port,
+          assignedIp: vpnStatus.assignedIp,
+          positive,
+        });
+        setHistory(res.history);
+        setRecommendation(res.recommendation);
+        pushToast(
+          positive ? 'success' : 'info',
+          positive
+            ? `بازخورد مثبت برای ${city} ثبت شد و امتیاز پایداری ارتقا یافت.`
+            : `بازخورد منفی برای ${city} ثبت شد تا در اولویت‌بندی بعدی لحاظ شود.`
+        );
+      } catch (err) {
+        pushToast('error', `خطا در ثبت بازخورد: ${(err as Error).message}`);
+      }
     },
     [carrier.carrierId, pushToast, recommendation, vpnStatus]
   );
@@ -446,41 +505,61 @@ export default function App() {
   const handleDeleteRecord = useCallback(
     async (id: string) => {
       if (!window.windGuide) return;
-      const next = await window.windGuide.deleteHistoryRecord(id);
-      setHistory(next);
-      pushToast('info', 'رکورد از تاریخچه حذف شد.');
+      try {
+        const next = await window.windGuide.deleteHistoryRecord(id);
+        setHistory(next);
+        pushToast('info', 'رکورد از تاریخچه حذف شد.');
+      } catch (err) {
+        pushToast('error', `خطا در حذف رکورد: ${(err as Error).message}`);
+      }
     },
     [pushToast]
   );
 
   const handleClearProLocked = useCallback(async () => {
     if (!window.windGuide) return;
-    const next = await window.windGuide.clearProLockedCities();
-    setProLockedCities(next);
-    pushToast('info', 'لیست سرورهای Pro قفل‌شده پاکسازی شد.');
+    try {
+      const next = await window.windGuide.clearProLockedCities();
+      setProLockedCities(next);
+      pushToast('info', 'لیست سرورهای Pro قفل‌شده پاکسازی شد.');
+    } catch (err) {
+      pushToast('error', `خطا در پاکسازی لیست Pro: ${(err as Error).message}`);
+    }
   }, [pushToast]);
 
   const handleExportHistory = useCallback(async () => {
     if (!window.windGuide) return;
-    const res = await window.windGuide.exportHistory();
-    pushToast(res.ok ? 'success' : 'warn', res.messageFa);
+    try {
+      const res = await window.windGuide.exportHistory();
+      pushToast(res.ok ? 'success' : 'warn', res.messageFa);
+    } catch (err) {
+      pushToast('error', `خطا در خروجی گرفتن: ${(err as Error).message}`);
+    }
   }, [pushToast]);
 
   const handleImportHistory = useCallback(async () => {
     if (!window.windGuide) return;
-    const res = await window.windGuide.importHistory();
-    if (res.ok && res.history) {
-      setHistory(res.history);
+    try {
+      const res = await window.windGuide.importHistory();
+      if (res.ok && res.history) {
+        setHistory(res.history);
+      }
+      pushToast(res.ok ? 'success' : 'error', res.messageFa);
+    } catch (err) {
+      pushToast('error', `خطا در بازیابی تاریخچه: ${(err as Error).message}`);
     }
-    pushToast(res.ok ? 'success' : 'error', res.messageFa);
   }, [pushToast]);
 
   const handleResetHistory = useCallback(async () => {
     if (!window.windGuide) return;
-    const next = await window.windGuide.resetHistory();
-    setHistory(next);
-    setProLockedCities([]);
-    pushToast('info', 'تمام تاریخچه شخصی بازنشانی شد.');
+    try {
+      const next = await window.windGuide.resetHistory();
+      setHistory(next);
+      setProLockedCities([]);
+      pushToast('info', 'تمام تاریخچه شخصی بازنشانی شد.');
+    } catch (err) {
+      pushToast('error', `خطا در بازنشانی تاریخچه: ${(err as Error).message}`);
+    }
   }, [pushToast]);
 
   const handleClearLogs = useCallback(async () => {
@@ -491,41 +570,57 @@ export default function App() {
 
   const handleCheckUpdates = useCallback(async () => {
     if (!window.windGuide) return;
-    const next = await window.windGuide.checkForUpdates();
-    setUpdater(next);
-    if (next.phase === 'up_to_date') {
-      pushToast('success', next.messageFa || 'برنامه به‌روز است.');
-    } else if (next.phase === 'available' && next.updateInfo) {
-      pushToast('info', `نسخه جدید v${next.updateInfo.version} یافت شد و آماده دانلود است.`);
-    } else if (next.phase === 'downloaded' && next.updateInfo) {
-      pushToast('success', `نسخه v${next.updateInfo.version} دانلود شده و آماده نصب است.`);
-    } else if (next.phase === 'error' && next.messageFa) {
-      pushToast('warn', next.messageFa);
+    try {
+      const next = await window.windGuide.checkForUpdates();
+      setUpdater(next);
+      if (next.phase === 'up_to_date') {
+        pushToast('success', next.messageFa || 'برنامه به‌روز است.');
+      } else if (next.phase === 'available' && next.updateInfo) {
+        pushToast('info', `نسخه جدید v${next.updateInfo.version} یافت شد و آماده دانلود است.`);
+      } else if (next.phase === 'downloaded' && next.updateInfo) {
+        pushToast('success', `نسخه v${next.updateInfo.version} دانلود شده و آماده نصب است.`);
+      } else if (next.phase === 'error' && next.messageFa) {
+        pushToast('warn', next.messageFa);
+      }
+    } catch (err) {
+      pushToast('error', `خطا در بررسی آپدیت: ${(err as Error).message}`);
     }
   }, [pushToast]);
 
   const handleDownloadUpdate = useCallback(async () => {
     if (!window.windGuide) return;
-    const next = await window.windGuide.downloadUpdate();
-    setUpdater(next);
-    if (next.phase === 'downloaded') {
-      pushToast('success', next.messageFa || 'دانلود آپدیت تکمیل شد و آماده نصب است.');
-    } else if (next.phase === 'error' && next.messageFa) {
-      pushToast('error', next.messageFa);
+    try {
+      const next = await window.windGuide.downloadUpdate();
+      setUpdater(next);
+      if (next.phase === 'downloaded') {
+        pushToast('success', next.messageFa || 'دانلود آپدیت تکمیل شد و آماده نصب است.');
+      } else if (next.phase === 'error' && next.messageFa) {
+        pushToast('error', next.messageFa);
+      }
+    } catch (err) {
+      pushToast('error', `خطا در دانلود آپدیت: ${(err as Error).message}`);
     }
   }, [pushToast]);
 
   const handleCancelUpdateDownload = useCallback(async () => {
     if (!window.windGuide) return;
-    const next = await window.windGuide.cancelUpdateDownload();
-    setUpdater(next);
-    pushToast('info', 'دانلود آپدیت متوقف شد.');
+    try {
+      const next = await window.windGuide.cancelUpdateDownload();
+      setUpdater(next);
+      pushToast('info', 'دانلود آپدیت متوقف شد.');
+    } catch {
+      // ignore
+    }
   }, [pushToast]);
 
   const handleInstallUpdate = useCallback(async () => {
     if (!window.windGuide) return;
-    const res = await window.windGuide.installUpdate();
-    pushToast(res.ok ? 'success' : 'error', res.messageFa);
+    try {
+      const res = await window.windGuide.installUpdate();
+      pushToast(res.ok ? 'success' : 'error', res.messageFa);
+    } catch (err) {
+      pushToast('error', `خطا در نصب آپدیت: ${(err as Error).message}`);
+    }
   }, [pushToast]);
 
   const handleRevealDownloadedUpdate = useCallback(async () => {
@@ -536,9 +631,13 @@ export default function App() {
   const handleSaveUpdateToken = useCallback(
     async (token: string | null) => {
       if (!window.windGuide) return;
-      const next = await window.windGuide.setUpdateToken(token);
-      setUpdater(next);
-      pushToast(token ? 'success' : 'info', next.messageFa || 'تنظیمات توکن بروزرسانی شد.');
+      try {
+        const next = await window.windGuide.setUpdateToken(token);
+        setUpdater(next);
+        pushToast(token ? 'success' : 'info', next.messageFa || 'تنظیمات توکن بروزرسانی شد.');
+      } catch (err) {
+        pushToast('error', `خطا در ذخیره توکن: ${(err as Error).message}`);
+      }
     },
     [pushToast]
   );
@@ -608,7 +707,7 @@ export default function App() {
                 )}
                 {typeof item.badge === 'number' && item.badge > 0 && (
                   <span
-                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono-ltr ${
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-ltr ${
                       active
                         ? 'bg-white/20 text-white'
                         : 'bg-slate-200/80 text-slate-600 dark:bg-[#1F2937] dark:text-slate-300'
@@ -700,7 +799,7 @@ export default function App() {
                   history={history}
                   proLockedCities={proLockedCities}
                   busy={connectingAction || Boolean(benchmark?.active)}
-                  onConnect={(city, proto, port) => void handleConnect(city, proto, port)}
+                  onConnect={(city, proto, port, opts) => void handleConnect(city, proto, port, opts)}
                   onDeleteRecord={(id) => void handleDeleteRecord(id)}
                   onClearProLocked={() => void handleClearProLocked()}
                   onCopyText={handleCopyText}

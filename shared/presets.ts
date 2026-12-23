@@ -213,7 +213,7 @@ export const CARRIER_PRESETS: Record<CarrierId, CarrierProfilePreset> = {
     nameFa: 'رایتل',
     nameEn: 'Rightel',
     shortLabel: 'رایتل',
-    asns: ['57218'],
+    asns: ['57218', '62140'],
     priorityProtocols: [
       { protocol: 'wireguard', port: 443 },
       { protocol: 'stealth', port: 443 },

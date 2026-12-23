@@ -411,23 +411,26 @@ export class WindscribeCliService {
       state = 'connected';
     }
 
-    const inlineLocMatch = stateValue.match(/\*?connected\s*(?::|\bto\b)?\s*(.+)$/i);
-    if (inlineLocMatch && inlineLocMatch[1]) {
-      const candidateLoc = inlineLocMatch[1]
-        .replace(/\(checking\s+the\s+connection\)/gi, '')
-        .replace(/\(network\s+interference\s+detected\)/gi, '')
-        .trim();
-      if (candidateLoc && !/^(on|off|yes|no)$/i.test(candidateLoc)) {
-        locationRaw = candidateLoc;
+    const isVpnConnectedState = state === 'connected' || state === 'connected_unverified';
+    const isActiveOrConnecting = isVpnConnectedState || state === 'connecting';
+
+    if (isActiveOrConnecting) {
+      const inlineLocMatch = stateValue.match(/(?:^|\s|\*)connected\b\s*(?::|\bto\b)?\s*(.+)$/i);
+      if (inlineLocMatch && inlineLocMatch[1]) {
+        const candidateLoc = inlineLocMatch[1]
+          .replace(/\(checking\s+the\s+connection\)/gi, '')
+          .replace(/\(network\s+interference\s+detected\)/gi, '')
+          .trim();
+        if (candidateLoc && !/^(on|off|yes|no)$/i.test(candidateLoc)) {
+          locationRaw = candidateLoc;
+        }
       }
     }
-
-    const isVpnConnectedState = state === 'connected' || state === 'connected_unverified';
 
     // 2. Parse remaining structured lines
     for (const line of lines) {
       const locLine = line.match(/^(?:location|server|city)\s*:\s*(.+)$/i);
-      if (locLine && locLine[1] && !locationRaw) {
+      if (isActiveOrConnecting && locLine && locLine[1] && !locationRaw) {
         locationRaw = locLine[1].trim();
       }
 
@@ -730,10 +733,12 @@ export class WindscribeCliService {
         continue;
       }
 
-      const isProOnly = /(\s\*$|\*\s*$|\[pro\]|\(pro\)|\bpro\s+only\b)/i.test(trimmed);
+      const isProOnly =
+        /(\s\*$|\*\s*$|^\*\s+|\[pro\]|\(pro\)|\bpro\s+only\b)/i.test(trimmed);
       const isDisabled = /\(disabled\)|\[disabled\]/i.test(trimmed);
       const is10Gbps = /\(10\s*gbps\)|\[10\s*gbps\]|\(10g\)|\[10g\]/i.test(trimmed);
       const lineNoMarkers = trimmed
+        .replace(/^\*+\s*/g, '')
         .replace(/\[pro\]|\(pro\)|\(disabled\)|\[disabled\]|\(10\s*gbps\)|\[10\s*gbps\]|\(10g\)|\[10g\]/gi, '')
         .replace(/\*+$/g, '')
         .trim();
@@ -850,14 +855,18 @@ export class WindscribeCliService {
       };
     }
 
-    // Also fetch pinned Favorite IPs and Pro Static IPs cleanly
-    const [favRaw, staticRaw] = await Promise.all([
-      this.runCommand(['locations', 'fav'], { timeoutMs: 8000, quietLog: true }),
-      this.runCommand(['locations', 'static'], { timeoutMs: 8000, quietLog: true }),
-    ]);
-
-    const favorites = favRaw.exitCode === 0 ? this.parseFavoritesOutput(favRaw.stdout) : [];
-    const staticIps = staticRaw.exitCode === 0 ? this.parseStaticIpsOutput(staticRaw.stdout) : [];
+    // Only query fav & static subcommands if primary `locations` command returned actual output
+    // (avoids unnecessary CLI invocations / GUI popups on older Windscribe versions)
+    let favorites: WindscribeFavoriteLocation[] = [];
+    let staticIps: WindscribeStaticIp[] = [];
+    if (raw.exitCode === 0 && raw.stdout.trim().length > 0) {
+      const [favRaw, staticRaw] = await Promise.all([
+        this.runCommand(['locations', 'fav'], { timeoutMs: 8000, quietLog: true }),
+        this.runCommand(['locations', 'static'], { timeoutMs: 8000, quietLog: true }),
+      ]);
+      favorites = favRaw.exitCode === 0 ? this.parseFavoritesOutput(favRaw.stdout) : [];
+      staticIps = staticRaw.exitCode === 0 ? this.parseStaticIpsOutput(staticRaw.stdout) : [];
+    }
 
     const parsed = this.parseLocationsOutput(raw.stdout, { favorites, staticIps });
     if (!parsed.supported) {
@@ -971,6 +980,25 @@ export class WindscribeCliService {
         connectTimeMs: Date.now() - startedAt,
         status,
         errorFa: `سرور ${targetLocation} نیازمند اشتراک Pro است و در اسکن‌های بعدی رد می‌شود.`,
+      };
+    }
+
+    // Fast-fail immediately on definitive CLI validation/location/protocol errors instead of waiting 3s+
+    if (
+      raw.exitCode !== 0 &&
+      /location\s+not\s+found|no\s+matching\s+location|invalid\s+(protocol|port|location|argument)|unknown\s+option|not\s+a\s+valid\s+(protocol|port)|firewall\s+is\s+blocking|cannot\s+connect\s+to\s+disabled/i.test(
+        combined
+      )
+    ) {
+      const status = await this.getStatus({ quietLog: true });
+      return {
+        ok: false,
+        proLocked: false,
+        cancelled: false,
+        timedOut: false,
+        connectTimeMs: Date.now() - startedAt,
+        status,
+        errorFa: `خطای Windscribe CLI برای ${targetLocation} (${protoArg}): ${combined}`,
       };
     }
 

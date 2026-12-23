@@ -611,7 +611,10 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   type="button"
                   disabled={!vpnStatus.cliInstalled || !vpnStatus.loggedIn || isConnecting || isScanning}
                   onClick={() =>
-                    onConnect(recommendation.city, recommendation.protocol, recommendation.port)
+                    onConnect(recommendation.city, recommendation.protocol, recommendation.port, {
+                      connectTarget: recommendation.nickname || recommendation.city,
+                      nickname: recommendation.nickname,
+                    })
                   }
                   className="fluent-btn-primary px-3.5 py-2 text-xs shrink-0"
                 >
@@ -721,7 +724,10 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <span className="w-2 h-2 rounded-full bg-emerald-500" />
             <span>
               کیفیت اتصال فعلی روی{' '}
-              <strong className="text-slate-900 dark:text-white">{preset.nameFa}</strong> چطور است؟
+              <strong className="text-slate-900 dark:text-white">
+                {carrier.carrierNameFa || preset.nameFa}
+              </strong>{' '}
+              چطور است؟
             </span>
           </div>
 
@@ -793,7 +799,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               )}
             </div>
             <h1 className="text-xl font-bold text-slate-900 dark:text-white mt-1.5">
-              بهترین پیشنهاد برای {preset.nameFa}
+              بهترین پیشنهاد برای {carrier.carrierNameFa || preset.nameFa}
             </h1>
           </div>
 
@@ -833,8 +839,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               <Globe className="w-3.5 h-3.5" />
               <span>سرور / شهر پیشنهادی</span>
             </div>
-            <div className="mt-1.5 text-base font-bold text-slate-900 dark:text-white font-mono-ltr text-right">
+            <div className="mt-1.5 text-base font-bold text-slate-900 dark:text-white font-mono-ltr text-right truncate">
               {recommendation.city}
+              {recommendation.nickname ? (
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                  {' '}
+                  ({recommendation.nickname})
+                </span>
+              ) : null}
             </div>
           </div>
 
@@ -867,7 +879,10 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               type="button"
               disabled={!vpnStatus.cliInstalled || !vpnStatus.loggedIn || isConnecting || isScanning}
               onClick={() =>
-                onConnect(recommendation.city, recommendation.protocol, recommendation.port)
+                onConnect(recommendation.city, recommendation.protocol, recommendation.port, {
+                  connectTarget: recommendation.nickname || recommendation.city,
+                  nickname: recommendation.nickname,
+                })
               }
               className="fluent-btn-primary px-5 py-2.5 shadow-sm"
             >
