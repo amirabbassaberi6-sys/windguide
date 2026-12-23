@@ -30,6 +30,73 @@ const NOT_LOGGED_IN_REGEX =
 export const OUTDATED_CLI_LOCATIONS_WARNING_FA =
   'نسخه فعلی Windscribe از لیست ترمینالی پشتیبانی نمی‌کند؛ لطفاً Windscribe Desktop را به آخرین نسخه آپدیت کنید (فعلاً لیست پایه ۵ کشور آمریکا، آلمان، هلند، ژاپن و انگلیس نمایش داده می‌شود).';
 
+export const WINDSCRIBE_NOT_RUNNING_FA =
+  'برنامه اصلی Windscribe باز نیست. برای جلوگیری از پرش و اجرای خودکار مکرر، WindGuide تا زمان باز شدن Windscribe صبر می‌کند.';
+
+export const WINDSCRIBE_UPDATING_FA =
+  'نصب‌کننده یا آپدیت Windscribe در حال اجرا است؛ WindGuide موقتاً ارتباط با CLI را متوقف کرد تا نصب/آپدیت بدون تداخل کامل شود.';
+
+export const WINDSCRIBE_CORRUPTED_INSTALL_FA =
+  'فایل اجرایی اصلی Windscribe.exe در پوشه نصب پیدا نشد (احتمال نصب ناقص، آپدیت نیمه‌تمام یا حذف توسط آنتی‌ویروس). برای جلوگیری از پرش، WindGuide متوقف شد؛ لطفاً Windscribe Desktop را دوباره نصب کنید.';
+
+const WINDSCRIBE_UPDATER_PROC_REGEX =
+  /^windscribe(?:[-_ ](?!cli\.exe$).+|(?:setup|install|update|uninst).*)\.exe$/i;
+
+export interface WindscribeProcessState {
+  appRunning: boolean | 'unknown';
+  updating: boolean;
+  updaterProcessName?: string;
+  checkedAt: number;
+}
+
+export function parseTasklistProcessNames(csvOutput: string): string[] {
+  const names: string[] = [];
+  for (const rawLine of stripAnsi(csvOutput).split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    // tasklist /FO CSV /NH outputs: "Image Name","PID","Session Name","Session#","Mem Usage"
+    const quotedMatch = trimmed.match(/^"([^"]+)"/);
+    if (quotedMatch && quotedMatch[1]) {
+      names.push(quotedMatch[1].trim());
+      continue;
+    }
+    const firstCol = trimmed.split(',')[0]?.trim();
+    if (firstCol) {
+      names.push(firstCol);
+    }
+  }
+  return names;
+}
+
+export function detectWindscribeProcessStateFromNames(names: string[]): WindscribeProcessState {
+  let appRunning = false;
+  let updating = false;
+  let updaterProcessName: string | undefined;
+
+  for (const rawName of names) {
+    const name = rawName.trim();
+    const lower = name.toLowerCase();
+    if (lower === 'windscribe.exe') {
+      appRunning = true;
+      continue;
+    }
+    if (lower === 'windscribeservice.exe' || lower === 'windscribe-cli.exe') {
+      continue;
+    }
+    if (WINDSCRIBE_UPDATER_PROC_REGEX.test(name)) {
+      updating = true;
+      if (!updaterProcessName) updaterProcessName = name;
+    }
+  }
+
+  return {
+    appRunning,
+    updating,
+    updaterProcessName,
+    checkedAt: Date.now(),
+  };
+}
+
 export interface RawCliOutput {
   stdout: string;
   stderr: string;
@@ -75,7 +142,9 @@ export function isProLockedMessage(text: string): boolean {
  * Type-safe, Windows-safe wrapper around windscribe-cli.exe.
  * - Uses child_process.execFile(..., { windowsHide: true, timeout }) ONLY (never shell/exec)
  * - Enforces a strict async FIFO mutex queue so concurrent CLI calls never collide
- * - Automatically retries transient "already running" responses up to 2 times with 500ms backoff
+ * - Guards against calling windscribe-cli.exe when Windscribe.exe is closed, updating, or corrupted
+ *   (because windscribe-cli auto-starts the GUI app on Windows and can collide with self-updates!)
+ * - Applies gentle retry & circuit-breaker backoff to avoid hammering a crashing/stuck instance
  */
 export class WindscribeCliService {
   private readonly diagnostics: DiagnosticsService;
@@ -84,15 +153,51 @@ export class WindscribeCliService {
   private queueTail: Promise<unknown> = Promise.resolve();
   private cachedLocations: LocationsResult | null = null;
   private lastStatus: WindscribeStatus | null = null;
+  private cachedProcessState: WindscribeProcessState | null = null;
+  private processProbeOverride: (() => Promise<WindscribeProcessState>) | null = null;
+  private integrityCheckEnabledOnNonWin = false;
+  private consecutiveCliErrors = 0;
+  private lastBlockedNoticeKey = '';
 
   constructor(diagnostics: DiagnosticsService, customCliPath = '') {
     this.diagnostics = diagnostics;
     this.customCliPath = customCliPath;
   }
 
+  public setProcessProbeForTesting(
+    probe: (() => Promise<WindscribeProcessState>) | null,
+    enableIntegrityCheck = false
+  ): void {
+    this.processProbeOverride = probe;
+    this.integrityCheckEnabledOnNonWin = enableIntegrityCheck;
+    this.cachedProcessState = null;
+  }
+
+  public getConsecutiveCliErrors(): number {
+    return this.consecutiveCliErrors;
+  }
+
+  public getSuggestedPollDelayMs(): number {
+    const issue = this.lastStatus?.issue ?? 'none';
+    if (
+      issue === 'not_installed' ||
+      issue === 'corrupted_install' ||
+      issue === 'updating' ||
+      issue === 'app_not_running'
+    ) {
+      return 15_000;
+    }
+    if (this.consecutiveCliErrors >= 4) return 120_000;
+    if (this.consecutiveCliErrors === 3) return 60_000;
+    if (this.consecutiveCliErrors === 2) return 30_000;
+    return 10_000;
+  }
+
   public setCustomCliPath(cliPath: string): void {
     this.customCliPath = cliPath.trim();
     this.cachedResolvedPath = null;
+    this.cachedProcessState = null;
+    this.lastBlockedNoticeKey = '';
   }
 
   public getLastStatus(): WindscribeStatus | null {
@@ -157,6 +262,83 @@ export class WindscribeCliService {
     }
 
     return null;
+  }
+
+  public async resolveGuiExePath(overrideCliPath?: string): Promise<string | null> {
+    const cliPath = await this.resolveCliPath(overrideCliPath);
+    const candidates: string[] = [];
+    if (cliPath) {
+      candidates.push(path.join(path.dirname(cliPath), 'Windscribe.exe'));
+    }
+    if (process.platform === 'win32') {
+      candidates.push(
+        'C:\\Program Files\\Windscribe\\Windscribe.exe',
+        'C:\\Program Files (x86)\\Windscribe\\Windscribe.exe'
+      );
+      if (process.env.LOCALAPPDATA) {
+        candidates.push(path.join(process.env.LOCALAPPDATA, 'Windscribe', 'Windscribe.exe'));
+      }
+    }
+    for (const candidate of candidates) {
+      if (await fileExists(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private async checkExecutableIntegrity(cliPath: string): Promise<boolean> {
+    if (process.platform !== 'win32' && !this.integrityCheckEnabledOnNonWin) {
+      return true;
+    }
+    const dir = path.dirname(cliPath);
+    const dirLower = dir.toLowerCase();
+    // On official Windows installs (e.g. C:\Program Files\Windscribe), Windscribe.exe sits next to windscribe-cli.exe
+    if (dirLower.includes('windscribe') || dirLower.includes('program files')) {
+      return fileExists(path.join(dir, 'Windscribe.exe'));
+    }
+    return true;
+  }
+
+  public async probeWindowsProcessState(force = false): Promise<WindscribeProcessState> {
+    if (!force && this.cachedProcessState && Date.now() - this.cachedProcessState.checkedAt < 2500) {
+      return this.cachedProcessState;
+    }
+
+    if (this.processProbeOverride) {
+      const next = await this.processProbeOverride();
+      this.cachedProcessState = next;
+      return next;
+    }
+
+    if (process.platform !== 'win32') {
+      const fallback: WindscribeProcessState = {
+        appRunning: true,
+        updating: false,
+        checkedAt: Date.now(),
+      };
+      this.cachedProcessState = fallback;
+      return fallback;
+    }
+
+    const state = await new Promise<WindscribeProcessState>((resolve) => {
+      execFile(
+        'tasklist.exe',
+        ['/FO', 'CSV', '/NH'],
+        { windowsHide: true, timeout: 3000, maxBuffer: 2 * 1024 * 1024 },
+        (error, stdout) => {
+          if (error) {
+            resolve({ appRunning: 'unknown', updating: false, checkedAt: Date.now() });
+            return;
+          }
+          const names = parseTasklistProcessNames(String(stdout ?? ''));
+          resolve(detectWindscribeProcessStateFromNames(names));
+        }
+      );
+    });
+
+    this.cachedProcessState = state;
+    return state;
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -261,7 +443,81 @@ export class WindscribeCliService {
         };
       }
 
-      const maxAttempts = allowBusyRetry ? 3 : 1;
+      // Guard 1: On Windows official installs, confirm Windscribe.exe sits beside windscribe-cli.exe
+      // so we never invoke a dangling CLI from a half-uninstalled/corrupted Windscribe folder.
+      const integrityOk = await this.checkExecutableIntegrity(cliPath);
+      if (!integrityOk) {
+        if (this.lastBlockedNoticeKey !== 'corrupted') {
+          this.lastBlockedNoticeKey = 'corrupted';
+          this.diagnostics.log({
+            source: 'cli',
+            level: 'error',
+            title: 'فایل Windscribe.exe در پوشه نصب یافت نشد (توقف خودکار CLI)',
+            command: cliPath,
+            detail: WINDSCRIBE_CORRUPTED_INSTALL_FA,
+          });
+        }
+        return {
+          stdout: '',
+          stderr: 'WINDSCRIBE_CORRUPTED: Windscribe.exe missing beside windscribe-cli.exe',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          spawnErrorCode: 'WINDSCRIBE_CORRUPTED',
+          cliPath,
+        };
+      }
+
+      // Guard 2: Never call windscribe-cli.exe when Windscribe is closed or updating!
+      // By official Windscribe design, windscribe-cli auto-starts Windscribe.exe on Windows
+      // and collides with Windscribe's updater/uninstaller if called continuously.
+      const procState = await this.probeWindowsProcessState(false);
+      if (procState.updating) {
+        const key = `updating:${procState.updaterProcessName ?? ''}`;
+        if (this.lastBlockedNoticeKey !== key) {
+          this.lastBlockedNoticeKey = key;
+          this.diagnostics.log({
+            source: 'cli',
+            level: 'warn',
+            title: 'آپدیت یا نصب‌کننده Windscribe شناسایی شد — CLI متوقف شد',
+            detail: `${WINDSCRIBE_UPDATING_FA}${procState.updaterProcessName ? ` (${procState.updaterProcessName})` : ''}`,
+          });
+        }
+        return {
+          stdout: '',
+          stderr: `WINDSCRIBE_UPDATING: ${procState.updaterProcessName || 'installer running'}`,
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          spawnErrorCode: 'WINDSCRIBE_UPDATING',
+          cliPath,
+        };
+      }
+
+      if (procState.appRunning === false || (procState.appRunning === 'unknown' && options?.quietLog)) {
+        if (this.lastBlockedNoticeKey !== 'not_running') {
+          this.lastBlockedNoticeKey = 'not_running';
+          this.diagnostics.log({
+            source: 'cli',
+            level: 'warn',
+            title: 'برنامه Windscribe باز نیست — جلوگیری از اجرای خودکار GUI توسط CLI',
+            detail: WINDSCRIBE_NOT_RUNNING_FA,
+          });
+        }
+        return {
+          stdout: '',
+          stderr: 'WINDSCRIBE_NOT_RUNNING: Windscribe.exe is not running',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          spawnErrorCode: 'WINDSCRIBE_NOT_RUNNING',
+          cliPath,
+        };
+      }
+
+      this.lastBlockedNoticeKey = '';
+
+      const maxAttempts = allowBusyRetry ? 2 : 1;
       let lastRes: RawCliOutput | null = null;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -281,8 +537,23 @@ export class WindscribeCliService {
             exitCode: res.exitCode,
             detail: combined.trim(),
           });
-          await sleep(500);
+          await sleep(1000);
           continue;
+        }
+
+        const isHealthy = !res.timedOut && !res.spawnErrorCode && (res.exitCode === 0 || args[0] === 'ip');
+        if (res.timedOut || res.spawnErrorCode) {
+          this.consecutiveCliErrors += 1;
+          if (this.consecutiveCliErrors === 2) {
+            this.diagnostics.log({
+              source: 'cli',
+              level: 'warn',
+              title: 'پاسخ‌دهی مکرر CLI با خطا/تایم‌اوت مواجه شد — کاهش خودکار سرعت بررسی',
+              detail: 'برای جلوگیری از فشار یا پرش Windscribe، فاصله بررسی خودکار وضعیت موقتاً افزایش یافت.',
+            });
+          }
+        } else if (isHealthy) {
+          this.consecutiveCliErrors = 0;
         }
 
         if (!options?.quietLog) {
@@ -315,10 +586,83 @@ export class WindscribeCliService {
     const checkedAt = new Date().toISOString();
     const combined = `${raw.stdout}\n${raw.stderr}`.trim();
 
+    if (raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED') {
+      return {
+        cliInstalled: false,
+        cliPath: raw.cliPath,
+        appRunning: false,
+        loggedIn: false,
+        state: 'unknown',
+        locationRaw: '',
+        city: '',
+        nickname: '',
+        protocol: '',
+        port: null,
+        assignedIp: '',
+        firewallState: '',
+        dataUsage: '',
+        unverifiedTunnel: false,
+        networkDisruptionWarning: false,
+        rawOutput: combined,
+        checkedAt,
+        issue: 'corrupted_install',
+        issueMessageFa: WINDSCRIBE_CORRUPTED_INSTALL_FA,
+      };
+    }
+
+    if (raw.spawnErrorCode === 'WINDSCRIBE_UPDATING') {
+      return {
+        cliInstalled: true,
+        cliPath: raw.cliPath,
+        appRunning: false,
+        loggedIn: true,
+        state: 'unknown',
+        locationRaw: '',
+        city: '',
+        nickname: '',
+        protocol: '',
+        port: null,
+        assignedIp: '',
+        firewallState: '',
+        dataUsage: '',
+        unverifiedTunnel: false,
+        networkDisruptionWarning: false,
+        rawOutput: combined,
+        checkedAt,
+        issue: 'updating',
+        issueMessageFa: WINDSCRIBE_UPDATING_FA,
+      };
+    }
+
+    if (raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING') {
+      return {
+        cliInstalled: true,
+        cliPath: raw.cliPath,
+        appRunning: false,
+        loggedIn: true,
+        state: 'disconnected',
+        locationRaw: '',
+        city: '',
+        nickname: '',
+        protocol: '',
+        port: null,
+        assignedIp: '',
+        firewallState: '',
+        dataUsage: '',
+        unverifiedTunnel: false,
+        networkDisruptionWarning: false,
+        rawOutput: combined,
+        checkedAt,
+        issue: 'app_not_running',
+        issueMessageFa: WINDSCRIBE_NOT_RUNNING_FA,
+      };
+    }
+
     if (raw.spawnErrorCode === 'ENOENT') {
       return {
         cliInstalled: false,
         cliPath: raw.cliPath,
+        appRunning: false,
         loggedIn: false,
         state: 'unknown',
         locationRaw: '',
@@ -582,10 +926,10 @@ export class WindscribeCliService {
       };
     }
 
-    if (status.issue === 'error') {
+    if (status.issue !== 'none') {
       return {
         ok: false,
-        resolvedPath: status.cliPath,
+        resolvedPath: resolved || status.cliPath,
         status,
         messageFa: status.issueMessageFa,
       };
@@ -840,8 +1184,21 @@ export class WindscribeCliService {
     }
 
     const raw = await this.runCommand(['locations'], { timeoutMs: 12_000 });
-    if (raw.spawnErrorCode === 'ENOENT') {
+    if (
+      raw.spawnErrorCode === 'ENOENT' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_UPDATING' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
+    ) {
       const fallbackLocs = getFallbackWindscribeLocations();
+      const warningMessageFa =
+        raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED'
+          ? WINDSCRIBE_CORRUPTED_INSTALL_FA
+          : raw.spawnErrorCode === 'WINDSCRIBE_UPDATING'
+            ? WINDSCRIBE_UPDATING_FA
+            : raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
+              ? WINDSCRIBE_NOT_RUNNING_FA
+              : 'windscribe-cli.exe یافت نشد؛ لیست پایه ۵ کشور (آمریکا، آلمان، هلند، ژاپن، انگلیس) نمایش داده می‌شود.';
       return {
         locations: fallbackLocs,
         cities: Array.from(new Set(fallbackLocs.map((l) => l.city))),
@@ -849,8 +1206,7 @@ export class WindscribeCliService {
         favorites: [],
         supported: false,
         isFallbackCatalog: true,
-        warningMessageFa:
-          'windscribe-cli.exe یافت نشد؛ لیست پایه ۵ کشور (آمریکا، آلمان، هلند، ژاپن، انگلیس) نمایش داده می‌شود.',
+        warningMessageFa,
         fetchedAt: new Date().toISOString(),
       };
     }
@@ -913,7 +1269,12 @@ export class WindscribeCliService {
 
     const deadline = Date.now() + maxWaitMs;
     let status = await this.getStatus({ quietLog: true });
-    while (status.cliInstalled && status.state !== 'disconnected' && Date.now() < deadline) {
+    while (
+      status.cliInstalled &&
+      status.issue === 'none' &&
+      status.state !== 'disconnected' &&
+      Date.now() < deadline
+    ) {
       await sleep(500);
       status = await this.getStatus({ quietLog: true });
     }
@@ -922,11 +1283,11 @@ export class WindscribeCliService {
 
   /**
    * Ensures a clean Disconnected state without firing redundant `disconnect` CLI commands
-   * when Windscribe is already disconnected.
+   * when Windscribe is already disconnected, closed, updating, or corrupted.
    */
   public async ensureDisconnected(maxWaitMs = 6000): Promise<WindscribeStatus> {
     const current = await this.getStatus({ quietLog: true });
-    if (!current.cliInstalled || current.state === 'disconnected') {
+    if (!current.cliInstalled || current.issue !== 'none' || current.state === 'disconnected') {
       return current;
     }
     return this.disconnect(maxWaitMs);
@@ -979,7 +1340,12 @@ export class WindscribeCliService {
       combined = `${raw.stdout}\n${raw.stderr}`.trim();
     }
 
-    if (raw.spawnErrorCode === 'ENOENT') {
+    if (
+      raw.spawnErrorCode === 'ENOENT' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_UPDATING' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
+    ) {
       const status = this.parseStatusOutput(raw);
       return {
         ok: false,
@@ -1053,6 +1419,23 @@ export class WindscribeCliService {
           connectTimeMs: Date.now() - startedAt,
           status: latestStatus,
           errorFa: 'اتصال توسط کاربر متوقف شد.',
+        };
+      }
+
+      if (
+        latestStatus.issue === 'not_installed' ||
+        latestStatus.issue === 'corrupted_install' ||
+        latestStatus.issue === 'updating' ||
+        latestStatus.issue === 'app_not_running'
+      ) {
+        return {
+          ok: false,
+          proLocked: false,
+          cancelled: false,
+          timedOut: false,
+          connectTimeMs: Date.now() - startedAt,
+          status: latestStatus,
+          errorFa: latestStatus.issueMessageFa,
         };
       }
 
@@ -1168,10 +1551,16 @@ export class WindscribeCliService {
     });
     const combined = `${raw.stdout}\n${raw.stderr}`.trim();
 
-    if (raw.spawnErrorCode === 'ENOENT') {
+    if (
+      raw.spawnErrorCode === 'ENOENT' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_UPDATING' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
+    ) {
+      const status = this.parseStatusOutput(raw);
       return {
         status: 'error',
-        messageFa: 'فایل windscribe-cli.exe یافت نشد.',
+        messageFa: status.issueMessageFa,
         rawOutput: combined,
       };
     }
@@ -1219,10 +1608,16 @@ export class WindscribeCliService {
     });
     const combined = `${raw.stdout}\n${raw.stderr}`.trim();
 
-    if (raw.spawnErrorCode === 'ENOENT') {
+    if (
+      raw.spawnErrorCode === 'ENOENT' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_CORRUPTED' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_UPDATING' ||
+      raw.spawnErrorCode === 'WINDSCRIBE_NOT_RUNNING'
+    ) {
+      const status = this.parseStatusOutput(raw);
       return {
         status: 'error',
-        messageFa: 'فایل windscribe-cli.exe یافت نشد.',
+        messageFa: status.issueMessageFa,
         rawOutput: combined,
       };
     }

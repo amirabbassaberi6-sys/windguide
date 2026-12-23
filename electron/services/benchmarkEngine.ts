@@ -898,7 +898,7 @@ export class BenchmarkEngine {
 
     try {
       const initialStatus = await this.cli.getStatus({ quietLog: true });
-      if (!initialStatus.cliInstalled || !initialStatus.loggedIn) {
+      if (!initialStatus.cliInstalled || !initialStatus.loggedIn || initialStatus.issue !== 'none') {
         const failedProgress: BenchmarkProgress = {
           runId,
           active: false,
@@ -1121,8 +1121,22 @@ export class BenchmarkEngine {
         progress.phaseTextFa = `[${i + 1}/${candidates.length}] آماده‌سازی اتصال برای ${displayName} (${cand.protocol}:${cand.port})...`;
         this.emitProgress(progress);
 
-        await this.cli.ensureDisconnected(5000);
+        const preState = await this.cli.ensureDisconnected(5000);
         currentlyConnectedCandidateId = null;
+        if (
+          preState.issue === 'not_installed' ||
+          preState.issue === 'corrupted_install' ||
+          preState.issue === 'updating' ||
+          preState.issue === 'app_not_running'
+        ) {
+          cand.status = 'cancelled';
+          cand.errorReason = preState.issueMessageFa;
+          notes.push(preState.issueMessageFa);
+          progress.summaryNoteFa = notes.join(' • ');
+          progress.phaseTextFa = preState.issueMessageFa;
+          this.emitProgress(progress);
+          break;
+        }
 
         if (this.cancelRequested) {
           cand.status = 'cancelled';
@@ -1140,6 +1154,21 @@ export class BenchmarkEngine {
         });
 
         cand.connectTimeMs = connectOutcome.connectTimeMs;
+
+        if (
+          connectOutcome.status.issue === 'not_installed' ||
+          connectOutcome.status.issue === 'corrupted_install' ||
+          connectOutcome.status.issue === 'updating' ||
+          connectOutcome.status.issue === 'app_not_running'
+        ) {
+          cand.status = 'cancelled';
+          cand.errorReason = connectOutcome.status.issueMessageFa;
+          notes.push(connectOutcome.status.issueMessageFa);
+          progress.summaryNoteFa = notes.join(' • ');
+          progress.phaseTextFa = connectOutcome.status.issueMessageFa;
+          this.emitProgress(progress);
+          break;
+        }
 
         if (connectOutcome.proLocked) {
           const lockedTargetLower = cand.connectTarget.toLowerCase();
@@ -1458,7 +1487,16 @@ export class BenchmarkEngine {
               : `اتصال به برنده قبلی ناموفق بود؛ تلاش برای اتصال به نفر ${idx + 1}: ${winLabel}...`;
           this.emitProgress(progress);
 
-          await this.cli.ensureDisconnected(5000);
+          const preFinal = await this.cli.ensureDisconnected(5000);
+          if (
+            preFinal.issue === 'not_installed' ||
+            preFinal.issue === 'corrupted_install' ||
+            preFinal.issue === 'updating' ||
+            preFinal.issue === 'app_not_running'
+          ) {
+            progress.phaseTextFa = preFinal.issueMessageFa;
+            break;
+          }
           const finalConnect = await this.cli.connect(targetWinner.connectTarget, winProto, winPort, {
             timeoutMs: connectTimeoutMs,
           });

@@ -128,6 +128,12 @@ function updateTrayDisplay(): void {
     vpnLabel = `متصل${vpn?.city ? ` (${vpn.city})` : ''}`;
   } else if (vpn?.state === 'connecting' || quickConnectInFlight) {
     vpnLabel = 'در حال اتصال...';
+  } else if (vpn?.issue === 'corrupted_install') {
+    vpnLabel = 'نصب Windscribe ناقص است';
+  } else if (vpn?.issue === 'updating') {
+    vpnLabel = 'Windscribe در حال آپدیت...';
+  } else if (vpn?.issue === 'app_not_running') {
+    vpnLabel = 'Windscribe باز نیست';
   } else if (vpn && !vpn.cliInstalled) {
     vpnLabel = 'Windscribe CLI یافت نشد';
   }
@@ -423,45 +429,62 @@ function createSystemTray(): void {
 }
 
 function startStatusPolling(): void {
-  if (statusPollTimer) return;
-  statusPollTimer = setInterval(() => {
-    if (statusPollInFlight || benchmarkEngine.isActivelyScanning() || quickConnectInFlight) return;
-    statusPollInFlight = true;
-    void (async () => {
-      try {
-        const prev = cliService.getLastStatus();
-        const next = await cliService.getStatus({ quietLog: true });
-        const changed =
-          !prev ||
-          prev.state !== next.state ||
-          prev.assignedIp !== next.assignedIp ||
-          prev.city !== next.city ||
-          prev.cliInstalled !== next.cliInstalled ||
-          prev.loggedIn !== next.loggedIn;
+  if (statusPollTimer || isQuitting) return;
 
-        if (changed) {
-          sendToRenderer('event:status-updated', next);
-          if (next.state === 'disconnected' && lastTunnelProbe) {
-            lastTunnelProbe = null;
-            sendToRenderer('event:tunnel-probe-updated', null);
-          }
-          updateTrayDisplay();
-          // If VPN just transitioned from connected -> disconnected, clear VPN guard seamlessly
-          const wasConnected =
-            prev?.state === 'connected' || prev?.state === 'connected_unverified';
-          if (wasConnected && next.state === 'disconnected') {
-            void carrierDetector.detect({
-              force: true,
-              reason: 'interface_change',
-              knownVpnStatus: next,
-            });
-          }
-        }
-      } finally {
-        statusPollInFlight = false;
+  const scheduleNext = () => {
+    if (isQuitting) return;
+    const delayMs = cliService.getSuggestedPollDelayMs();
+    statusPollTimer = setTimeout(() => {
+      statusPollTimer = null;
+      if (isQuitting) return;
+
+      if (statusPollInFlight || benchmarkEngine.isActivelyScanning() || quickConnectInFlight) {
+        scheduleNext();
+        return;
       }
-    })();
-  }, 6000);
+
+      statusPollInFlight = true;
+      void (async () => {
+        try {
+          const prev = cliService.getLastStatus();
+          const next = await cliService.getStatus({ quietLog: true });
+          const changed =
+            !prev ||
+            prev.state !== next.state ||
+            prev.assignedIp !== next.assignedIp ||
+            prev.city !== next.city ||
+            prev.cliInstalled !== next.cliInstalled ||
+            prev.loggedIn !== next.loggedIn ||
+            prev.issue !== next.issue ||
+            prev.appRunning !== next.appRunning;
+
+          if (changed) {
+            sendToRenderer('event:status-updated', next);
+            if (next.state === 'disconnected' && lastTunnelProbe) {
+              lastTunnelProbe = null;
+              sendToRenderer('event:tunnel-probe-updated', null);
+            }
+            updateTrayDisplay();
+            // If VPN just transitioned from connected -> disconnected, clear VPN guard seamlessly
+            const wasConnected =
+              prev?.state === 'connected' || prev?.state === 'connected_unverified';
+            if (wasConnected && next.state === 'disconnected' && next.issue === 'none') {
+              void carrierDetector.detect({
+                force: true,
+                reason: 'interface_change',
+                knownVpnStatus: next,
+              });
+            }
+          }
+        } finally {
+          statusPollInFlight = false;
+          scheduleNext();
+        }
+      })();
+    }, delayMs);
+  };
+
+  scheduleNext();
 }
 
 function registerIpcHandlers(): void {
@@ -470,7 +493,7 @@ function registerIpcHandlers(): void {
     const fallbackLocations = getFallbackWindscribeLocations();
     const [carrier, locations] = await Promise.all([
       carrierDetector.detect({ force: false, reason: 'launch', knownVpnStatus: vpnStatus }),
-      vpnStatus.cliInstalled && vpnStatus.loggedIn
+      vpnStatus.cliInstalled && vpnStatus.loggedIn && vpnStatus.issue === 'none'
         ? cliService.getLocations(false)
         : Promise.resolve({
             locations: fallbackLocations,
@@ -479,6 +502,7 @@ function registerIpcHandlers(): void {
             favorites: [],
             supported: false,
             isFallbackCatalog: true,
+            warningMessageFa: vpnStatus.issue !== 'none' ? vpnStatus.issueMessageFa : undefined,
             fetchedAt: new Date().toISOString(),
           }),
     ]);
@@ -554,6 +578,48 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('vpn:disconnect', async () => {
     return performDisconnect();
+  });
+
+  ipcMain.handle('vpn:launch-app', async () => {
+    const procState = await cliService.probeWindowsProcessState(true);
+    if (procState.updating) {
+      return {
+        ok: false,
+        messageFa: 'نصب‌کننده یا آپدیت Windscribe در حال اجرا است؛ لطفاً صبر کنید تا کامل شود.',
+      };
+    }
+    const guiExePath = await cliService.resolveGuiExePath();
+    if (!guiExePath) {
+      return {
+        ok: false,
+        messageFa:
+          'فایل اجرایی اصلی Windscribe.exe یافت نشد. لطفاً نسخه رسمی Windscribe Desktop را نصب کنید.',
+      };
+    }
+    const openErr = await shell.openPath(guiExePath);
+    if (openErr) {
+      diagnostics.log({
+        source: 'cli',
+        level: 'error',
+        title: 'خطا در اجرای Windscribe.exe',
+        command: guiExePath,
+        detail: openErr,
+      });
+      return {
+        ok: false,
+        messageFa: `خطا در باز کردن Windscribe: ${openErr}`,
+      };
+    }
+    diagnostics.log({
+      source: 'cli',
+      level: 'info',
+      title: 'برنامه Windscribe Desktop با درخواست کاربر اجرا شد',
+      command: guiExePath,
+    });
+    return {
+      ok: true,
+      messageFa: 'Windscribe در حال باز شدن است؛ چند ثانیه بعد وضعیت به‌طور خودکار بررسی می‌شود.',
+    };
   });
 
   ipcMain.handle('vpn:ip-rotate', async () => {
@@ -839,7 +905,10 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('app:open-external', async (_e, url: string) => {
-    if (typeof url === 'string' && /^https:\/\/github\.com\//i.test(url)) {
+    if (
+      typeof url === 'string' &&
+      (/^https:\/\/github\.com\//i.test(url) || /^https:\/\/windscribe\.com\//i.test(url))
+    ) {
       await shell.openExternal(url);
     }
   });
@@ -990,7 +1059,7 @@ if (!gotSingleInstanceLock) {
     appUpdater?.cancelDownload();
     carrierDetector?.stopNetworkWatcher();
     if (statusPollTimer) {
-      clearInterval(statusPollTimer);
+      clearTimeout(statusPollTimer);
       statusPollTimer = null;
     }
     if (autoUpdateTimer) {

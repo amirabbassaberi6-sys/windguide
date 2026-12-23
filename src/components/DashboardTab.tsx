@@ -89,6 +89,8 @@ interface DashboardTabProps {
   onCopyText: (text: string, label: string) => void;
   onOpenSettings: () => void;
   onOpenServers: () => void;
+  onLaunchWindscribe: () => void;
+  onOpenExternal: (url: string) => void;
   onDownloadUpdate: () => void;
   onCancelUpdateDownload: () => void;
   onInstallUpdate: () => void;
@@ -189,6 +191,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   onCopyText,
   onOpenSettings,
   onOpenServers,
+  onLaunchWindscribe,
+  onOpenExternal,
   onDownloadUpdate,
   onCancelUpdateDownload,
   onInstallUpdate,
@@ -208,7 +212,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   const isConnecting = vpnStatus.state === 'connecting' || connectingAction;
   const isScanning = Boolean(benchmark?.active);
   const isPausedConfirm = Boolean(benchmark?.pausedForConfirmation);
-  const cliReady = vpnStatus.cliInstalled && vpnStatus.loggedIn;
+  const cliReady =
+    vpnStatus.cliInstalled && vpnStatus.loggedIn && vpnStatus.issue === 'none';
 
   useEffect(() => {
     if (!isConnecting) {
@@ -432,7 +437,65 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         </div>
       )}
 
-      {!vpnStatus.cliInstalled && (
+      {vpnStatus.issue === 'corrupted_install' && (
+        <div className="rounded-2xl border border-rose-500/25 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-rose-900 dark:text-rose-200 max-w-2xl">
+            <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+            <span>
+              <strong>نصب Windscribe ناقص یا حذف شده است.</strong> فایل{' '}
+              <code className="font-mono-ltr">Windscribe.exe</code> پیدا نشد؛ برای جلوگیری از پرش،
+              WindGuide متوقف شد.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenExternal('https://windscribe.com/download')}
+              className="rounded-full bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-1 text-xs font-medium"
+            >
+              دانلود Windscribe رسمی
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="rounded-full border border-rose-300 dark:border-rose-500/40 text-rose-800 dark:text-rose-200 px-3 py-1 text-xs font-medium"
+            >
+              تنظیم مسیر
+            </button>
+          </div>
+        </div>
+      )}
+
+      {vpnStatus.issue === 'updating' && (
+        <div className="rounded-2xl border border-blue-500/25 bg-blue-50 dark:bg-blue-500/10 px-4 py-3 flex items-center gap-2.5 text-xs text-blue-900 dark:text-blue-200">
+          <Loader2 className="w-4 h-4 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
+          <span>
+            <strong>آپدیت یا نصب Windscribe در حال اجرا است.</strong> WindGuide موقتاً متوقف شده تا
+            نصب بدون تداخل تمام شود.
+          </span>
+        </div>
+      )}
+
+      {vpnStatus.issue === 'app_not_running' && (
+        <div className="rounded-2xl border border-amber-500/25 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-amber-900 dark:text-amber-200 max-w-2xl">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              <strong>برنامه اصلی Windscribe باز نیست.</strong> برای جلوگیری از پرش و اجرای مکرر،
+              WindGuide آن را خودکار باز نمی‌کند.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onLaunchWindscribe}
+            className="rounded-full bg-amber-600 hover:bg-amber-700 text-white px-3.5 py-1 text-xs font-medium shrink-0"
+          >
+            باز کردن Windscribe
+          </button>
+        </div>
+      )}
+
+      {!vpnStatus.cliInstalled && vpnStatus.issue !== 'corrupted_install' && (
         <div className="rounded-2xl border border-rose-500/25 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs text-rose-900 dark:text-rose-200">
             <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
@@ -441,17 +504,26 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               بدهید.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="rounded-full bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-1 text-xs font-medium"
-          >
-            تنظیم مسیر
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenExternal('https://windscribe.com/download')}
+              className="rounded-full bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-1 text-xs font-medium"
+            >
+              دانلود Windscribe رسمی
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="rounded-full border border-rose-300 dark:border-rose-500/40 text-rose-800 dark:text-rose-200 px-3 py-1 text-xs font-medium"
+            >
+              تنظیم مسیر
+            </button>
+          </div>
         </div>
       )}
 
-      {vpnStatus.cliInstalled && !vpnStatus.loggedIn && (
+      {vpnStatus.cliInstalled && vpnStatus.issue === 'not_logged_in' && (
         <div className="rounded-2xl border border-amber-500/25 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 flex items-center gap-2.5 text-xs text-amber-900 dark:text-amber-200">
           <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
           <span>ابتدا داخل برنامه Windscribe وارد حساب کاربری خود شوید.</span>

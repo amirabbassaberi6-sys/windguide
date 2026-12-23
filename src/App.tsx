@@ -87,7 +87,7 @@ const INITIAL_LOCATIONS: LocationsResult = {
 
 const INITIAL_UPDATER: UpdaterStatus = {
   phase: 'idle',
-  currentVersion: '1.3.1',
+  currentVersion: '1.3.2',
   installMode: 'setup',
   repo: 'amirabbassaberi6-sys/windguide',
   hasSavedToken: false,
@@ -353,6 +353,16 @@ export default function App() {
       pushToast('error', `خطا در قطع اتصال VPN: ${(err as Error).message}`);
     } finally {
       setConnectingAction(false);
+    }
+  }, [pushToast]);
+
+  const handleLaunchWindscribe = useCallback(async () => {
+    if (!window.windGuide) return;
+    try {
+      const res = await window.windGuide.launchWindscribeApp();
+      pushToast(res.ok ? 'info' : 'warn', res.messageFa);
+    } catch (err) {
+      pushToast('error', `خطا در باز کردن Windscribe: ${(err as Error).message}`);
     }
   }, [pushToast]);
 
@@ -786,6 +796,8 @@ export default function App() {
                   onCopyText={handleCopyText}
                   onOpenSettings={() => setActiveTab('settings')}
                   onOpenServers={() => setActiveTab('servers')}
+                  onLaunchWindscribe={() => void handleLaunchWindscribe()}
+                  onOpenExternal={(url) => void handleOpenExternalUrl(url)}
                   onDownloadUpdate={() => void handleDownloadUpdate()}
                   onCancelUpdateDownload={() => void handleCancelUpdateDownload()}
                   onInstallUpdate={() => void handleInstallUpdate()}
@@ -798,7 +810,7 @@ export default function App() {
                   locations={locations}
                   history={history}
                   proLockedCities={proLockedCities}
-                  cliReady={vpnStatus.cliInstalled && vpnStatus.loggedIn}
+                  cliReady={vpnStatus.cliInstalled && vpnStatus.loggedIn && vpnStatus.issue === 'none'}
                   busy={connectingAction || Boolean(benchmark?.active)}
                   refreshingLocations={refreshingLocations}
                   onRefreshLocations={() => void handleRefreshLocations()}

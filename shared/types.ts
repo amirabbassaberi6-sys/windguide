@@ -64,11 +64,20 @@ export type VpnConnectionState =
   | 'disconnected'
   | 'unknown';
 
-export type CliHealthIssue = 'none' | 'not_installed' | 'not_logged_in' | 'outdated_locations' | 'error';
+export type CliHealthIssue =
+  | 'none'
+  | 'not_installed'
+  | 'corrupted_install'
+  | 'updating'
+  | 'app_not_running'
+  | 'not_logged_in'
+  | 'outdated_locations'
+  | 'error';
 
 export interface WindscribeStatus {
   cliInstalled: boolean;
   cliPath: string;
+  appRunning?: boolean;
   loggedIn: boolean;
   state: VpnConnectionState;
   locationRaw: string;
@@ -376,6 +385,7 @@ export interface WindGuideApi {
     options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
   ) => Promise<ConnectResult>;
   disconnect: () => Promise<WindscribeStatus>;
+  launchWindscribeApp: () => Promise<{ ok: boolean; messageFa: string }>;
   rotateIp: () => Promise<IpActionResult>;
   favoriteIp: () => Promise<IpActionResult>;
   probeTunnel: () => Promise<TunnelProbeResult>;

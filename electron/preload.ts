@@ -39,6 +39,7 @@ const windGuideApi: WindGuideApi = {
     options?: { connectTarget?: string; nickname?: string; isStatic?: boolean }
   ) => ipcRenderer.invoke('vpn:connect', { city, protocol, port, ...options }),
   disconnect: () => ipcRenderer.invoke('vpn:disconnect'),
+  launchWindscribeApp: () => ipcRenderer.invoke('vpn:launch-app'),
   rotateIp: () => ipcRenderer.invoke('vpn:ip-rotate'),
   favoriteIp: () => ipcRenderer.invoke('vpn:ip-fav'),
   probeTunnel: () => ipcRenderer.invoke('vpn:probe-tunnel'),
