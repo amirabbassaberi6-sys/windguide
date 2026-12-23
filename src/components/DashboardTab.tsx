@@ -241,20 +241,32 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
   const CarrierIcon = carrier.carrierId === 'other' ? Wifi : Smartphone;
 
-  const progressPct =
-    benchmark && benchmark.total > 0
-      ? Math.round(
-          (benchmark.candidates.filter(
-            (c) =>
-              c.status === 'passed' ||
-              c.status === 'failed' ||
-              c.status === 'pro_locked' ||
-              c.status === 'cancelled'
-          ).length /
-            benchmark.total) *
-            100
-        )
-      : 0;
+  const progressPct = useMemo(() => {
+    if (!benchmark || benchmark.total <= 0) return 0;
+    let units = 0;
+    for (const c of benchmark.candidates) {
+      switch (c.status) {
+        case 'passed':
+        case 'failed':
+        case 'pro_locked':
+        case 'cancelled':
+          units += 1;
+          break;
+        case 'verifying_tunnel':
+          units += 0.78;
+          break;
+        case 'connecting':
+          units += 0.45;
+          break;
+        case 'disconnecting':
+          units += 0.15;
+          break;
+        default:
+          break;
+      }
+    }
+    return Math.min(100, Math.round((units / benchmark.total) * 100));
+  }, [benchmark]);
 
   const showUpdateBanner =
     updater.updateInfo &&
@@ -966,34 +978,41 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
         </div>
 
-        {/* Country Scope Strip for Smart Scan */}
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1 border-t border-slate-200/70 dark:border-[#1F2937]/80">
-          <span className="text-slate-500 dark:text-slate-400 ml-1">محدوده اسکن هوشمند:</span>
-          {(
-            [
-              { id: 'all', label: 'پیشنهاد اپراتور' },
-              { id: 'top5', label: '۵ کشور منتخب' },
-              { id: 'us', label: 'آمریکا' },
-              { id: 'de', label: 'آلمان' },
-              { id: 'nl', label: 'هلند' },
-              { id: 'jp', label: 'ژاپن' },
-              { id: 'uk', label: 'انگلیس' },
-            ] as Array<{ id: CountryFilterId; label: string }>
-          ).map((scope) => (
-            <button
-              key={scope.id}
-              type="button"
-              disabled={isScanning}
-              onClick={() => setScanCountry(scope.id)}
-              className={`rounded-md px-2.5 py-1 font-medium border transition-colors ${
-                scanCountry === scope.id
-                  ? 'bg-blue-50 text-blue-700 border-blue-300 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/40'
-                  : 'bg-transparent text-slate-500 border-slate-200 hover:text-slate-800 dark:text-slate-400 dark:border-[#1F2937] dark:hover:text-slate-200'
-              }`}
-            >
-              {scope.label}
-            </button>
-          ))}
+        {/* Country Scope Strip + Scan Mode Hint */}
+        <div className="space-y-2 pt-1 border-t border-slate-200/70 dark:border-[#1F2937]/80">
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-slate-500 dark:text-slate-400 ml-1">محدوده اسکن هوشمند:</span>
+            {(
+              [
+                { id: 'all', label: 'پیشنهاد اپراتور' },
+                { id: 'top5', label: '۵ کشور منتخب' },
+                { id: 'us', label: 'آمریکا' },
+                { id: 'de', label: 'آلمان' },
+                { id: 'nl', label: 'هلند' },
+                { id: 'jp', label: 'ژاپن' },
+                { id: 'uk', label: 'انگلیس' },
+              ] as Array<{ id: CountryFilterId; label: string }>
+            ).map((scope) => (
+              <button
+                key={scope.id}
+                type="button"
+                disabled={isScanning}
+                onClick={() => setScanCountry(scope.id)}
+                className={`rounded-md px-2.5 py-1 font-medium border transition-colors ${
+                  scanCountry === scope.id
+                    ? 'bg-blue-50 text-blue-700 border-blue-300 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/40'
+                    : 'bg-transparent text-slate-500 border-slate-200 hover:text-slate-800 dark:text-slate-400 dark:border-[#1F2937] dark:hover:text-slate-200'
+                }`}
+              >
+                {scope.label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            {scanMode === 'quick'
+              ? `حالت سریع (${settings.quickScanCount} سرور): گرم‌کردن تونل + ۳ تست پینگ میانه و جیتر + جایگزینی خودکار سرورهای Pro.`
+              : `حالت عمیق (${settings.deepScanCount} سرور): پوشش پروتکل‌های متنوع (WireGuard، WStunnel، Stealth)، ۴ تست پینگ + جیتر + تست سرعت دانلود واقعی و چرخش هوشمند پروتکل در صورت مسدودی.`}
+          </p>
         </div>
 
         {/* Optional Manual Quick-Connect Bar */}
@@ -1094,6 +1113,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               )}
             </div>
 
+            {benchmark.summaryNoteFa && (
+              <div className="rounded-lg border border-amber-500/25 bg-amber-50/70 dark:bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                {benchmark.summaryNoteFa}
+              </div>
+            )}
+
             {benchmark.total > 0 && (
               <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#1F2937] overflow-hidden">
                 <div
@@ -1104,7 +1129,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                         ? 'bg-emerald-500'
                         : 'bg-amber-500'
                   }`}
-                  style={{ width: `${Math.max(benchmark.active ? 8 : 0, progressPct)}%` }}
+                  style={{ width: `${Math.max(benchmark.active ? 6 : 0, progressPct)}%` }}
                 />
               </div>
             )}
@@ -1118,7 +1143,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                       <th className="text-right py-2 font-medium">پروتکل:پورت</th>
                       <th className="text-right py-2 font-medium">وضعیت</th>
                       <th className="text-right py-2 font-medium">آی‌پی دریافتی</th>
-                      <th className="text-right py-2 font-medium">پینگ تونل</th>
+                      <th className="text-right py-2 font-medium">پینگ / کیفیت</th>
                       <th className="text-right py-2 font-medium">زمان اتصال</th>
                       <th className="text-left py-2 font-medium">عملیات</th>
                     </tr>
@@ -1126,6 +1151,11 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                   <tbody className="divide-y divide-slate-200/60 dark:divide-[#1F2937]/70">
                     {benchmark.candidates.map((cand) => {
                       const isWinner = benchmark.winner?.id === cand.id;
+                      const failoverChanged = Boolean(
+                        cand.actualProtocol &&
+                          (cand.actualProtocol !== cand.protocol ||
+                            (cand.actualPort && cand.actualPort !== cand.port))
+                      );
                       return (
                         <tr
                           key={cand.id}
@@ -1156,13 +1186,23 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                             </div>
                           </td>
                           <td className="py-2 font-mono-ltr text-right text-slate-700 dark:text-slate-300">
-                            {formatProtocolLabel(cand.protocol)}:{cand.port}
+                            <div>
+                              {formatProtocolLabel(cand.protocol)}:{cand.port}
+                            </div>
+                            {failoverChanged && (
+                              <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                                → {cand.actualProtocol}:{cand.actualPort ?? cand.port}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2">
                             <div className="flex flex-col gap-0.5">
                               <div>{renderCandidateBadge(cand.status)}</div>
                               {cand.errorReason && cand.status !== 'passed' && (
-                                <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
+                                <span
+                                  className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[210px]"
+                                  title={cand.errorReason}
+                                >
                                   {cand.errorReason}
                                 </span>
                               )}
@@ -1173,9 +1213,39 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                           </td>
                           <td className="py-2 font-mono-ltr text-right font-semibold">
                             {cand.avgLatencyMs !== null ? (
-                              <span className="text-emerald-600 dark:text-emerald-400">
-                                {cand.avgLatencyMs} ms ({cand.probesPassed}/{cand.probesTotal})
-                              </span>
+                              <div className="space-y-0.5">
+                                <div
+                                  className={
+                                    cand.status === 'passed'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-amber-600 dark:text-amber-400'
+                                  }
+                                >
+                                  {cand.avgLatencyMs} ms
+                                  {cand.jitterMs !== null && cand.jitterMs !== undefined && (
+                                    <span className="text-[10px] font-normal opacity-80">
+                                      {' '}
+                                      ±{cand.jitterMs}ms
+                                    </span>
+                                  )}{' '}
+                                  <span className="text-[10px] font-normal opacity-80">
+                                    ({cand.probesPassed}/{cand.probesTotal})
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-end gap-1.5 text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                  {cand.throughputMbps !== null &&
+                                    cand.throughputMbps !== undefined && (
+                                      <span className="text-blue-600 dark:text-blue-400 font-semibold">
+                                        {cand.throughputMbps} Mbps
+                                      </span>
+                                    )}
+                                  {cand.qualityScore !== undefined && (
+                                    <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.25 text-slate-600 dark:text-slate-300">
+                                      کیفیت {cand.qualityScore}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
                             ) : (
                               <span className="text-slate-400">—</span>
                             )}

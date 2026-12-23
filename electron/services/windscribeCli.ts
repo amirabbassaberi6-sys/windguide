@@ -914,10 +914,22 @@ export class WindscribeCliService {
     const deadline = Date.now() + maxWaitMs;
     let status = await this.getStatus({ quietLog: true });
     while (status.cliInstalled && status.state !== 'disconnected' && Date.now() < deadline) {
-      await sleep(700);
+      await sleep(500);
       status = await this.getStatus({ quietLog: true });
     }
     return status;
+  }
+
+  /**
+   * Ensures a clean Disconnected state without firing redundant `disconnect` CLI commands
+   * when Windscribe is already disconnected.
+   */
+  public async ensureDisconnected(maxWaitMs = 6000): Promise<WindscribeStatus> {
+    const current = await this.getStatus({ quietLog: true });
+    if (!current.cliInstalled || current.state === 'disconnected') {
+      return current;
+    }
+    return this.disconnect(maxWaitMs);
   }
 
   public async connect(
@@ -939,11 +951,34 @@ export class WindscribeCliService {
       ? ['connect', '-n', 'static', targetLocation, protoArg]
       : ['connect', '-n', targetLocation, protoArg];
 
-    const raw = await this.runCommand(cliArgs, {
+    let raw = await this.runCommand(cliArgs, {
       timeoutMs: Math.max(timeoutMs, 12_000),
     });
 
-    const combined = `${raw.stdout}\n${raw.stderr}`.trim();
+    let combined = `${raw.stdout}\n${raw.stderr}`.trim();
+
+    // Compatibility fallback for older Windscribe CLI versions that do not accept `-n` (non-blocking)
+    if (
+      raw.exitCode !== 0 &&
+      /(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)[^\n]*-n|unexpected\s+argument[^\n]*-n/i.test(
+        combined
+      )
+    ) {
+      const legacyArgs = options?.isStatic
+        ? ['connect', 'static', targetLocation, protoArg]
+        : ['connect', targetLocation, protoArg];
+      this.diagnostics.log({
+        source: 'cli',
+        level: 'warn',
+        title: 'نسخه قدیمی CLI از پرچم -n پشتیبانی نکرد؛ تلاش با دستور سازگار...',
+        command: `windscribe-cli ${legacyArgs.join(' ')}`,
+      });
+      raw = await this.runCommand(legacyArgs, {
+        timeoutMs: Math.max(timeoutMs, 14_000),
+      });
+      combined = `${raw.stdout}\n${raw.stderr}`.trim();
+    }
+
     if (raw.spawnErrorCode === 'ENOENT') {
       const status = this.parseStatusOutput(raw);
       return {
@@ -983,7 +1018,7 @@ export class WindscribeCliService {
       };
     }
 
-    // Fast-fail immediately on definitive CLI validation/location/protocol errors instead of waiting 3s+
+    // Fast-fail immediately on definitive CLI validation/location/protocol errors
     if (
       raw.exitCode !== 0 &&
       /location\s+not\s+found|no\s+matching\s+location|invalid\s+(protocol|port|location|argument)|unknown\s+option|not\s+a\s+valid\s+(protocol|port)|firewall\s+is\s+blocking|cannot\s+connect\s+to\s+disabled/i.test(
@@ -1002,9 +1037,11 @@ export class WindscribeCliService {
       };
     }
 
-    // Poll status every 1.2s until Connected / *Connected, Failed, or Timeout
+    // Poll status every 850ms until Connected / *Connected, definitive Drop/Fail, or Timeout
     const deadline = startedAt + timeoutMs;
     let latestStatus = await this.getStatus({ quietLog: true });
+    let sawConnecting = false;
+    let consecutiveDisconnected = 0;
 
     while (Date.now() < deadline) {
       if (options?.shouldCancel?.()) {
@@ -1020,6 +1057,14 @@ export class WindscribeCliService {
       }
 
       if (latestStatus.state === 'connected' || latestStatus.state === 'connected_unverified') {
+        // If connected state arrived before Windscribe populated assignedIp/protocol, do 1 quick refresh
+        if (!latestStatus.assignedIp && Date.now() + 450 < deadline) {
+          await sleep(400);
+          const refreshed = await this.getStatus({ quietLog: true });
+          if (refreshed.state === 'connected' || refreshed.state === 'connected_unverified') {
+            latestStatus = refreshed;
+          }
+        }
         return {
           ok: true,
           proLocked: false,
@@ -1043,19 +1088,54 @@ export class WindscribeCliService {
       }
 
       const elapsed = Date.now() - startedAt;
-      if (latestStatus.state === 'disconnected' && elapsed > 3000 && raw.exitCode !== 0) {
-        return {
-          ok: false,
-          proLocked: false,
-          cancelled: false,
-          timedOut: false,
-          connectTimeMs: elapsed,
-          status: latestStatus,
-          errorFa: combined || `اتصال به ${targetLocation} (${protoArg}) ناموفق بود.`,
-        };
+
+      if (latestStatus.state === 'connecting' || latestStatus.state === 'disconnecting') {
+        sawConnecting = true;
+        consecutiveDisconnected = 0;
+      } else if (latestStatus.state === 'disconnected') {
+        consecutiveDisconnected += 1;
+
+        // Fast-fail 1: CLI itself returned non-zero and Windscribe is still Disconnected after 2.5s
+        if (raw.exitCode !== 0 && elapsed >= 2500) {
+          return {
+            ok: false,
+            proLocked: false,
+            cancelled: false,
+            timedOut: false,
+            connectTimeMs: elapsed,
+            status: latestStatus,
+            errorFa: combined || `اتصال به ${targetLocation} (${protoArg}) ناموفق بود.`,
+          };
+        }
+
+        // Fast-fail 2: Windscribe entered Connecting, then dropped back to Disconnected for 2 consecutive polls
+        if (sawConnecting && consecutiveDisconnected >= 2 && elapsed >= 2500) {
+          return {
+            ok: false,
+            proLocked: false,
+            cancelled: false,
+            timedOut: false,
+            connectTimeMs: elapsed,
+            status: latestStatus,
+            errorFa: `اتصال به ${targetLocation} (${protoArg}) توسط سرور/شبکه قطع شد.`,
+          };
+        }
+
+        // Fast-fail 3: `connect -n` returned 0 but Windscribe never entered Connecting after 5.5s (5 polls)
+        if (!sawConnecting && consecutiveDisconnected >= 5 && elapsed >= 5500) {
+          return {
+            ok: false,
+            proLocked: false,
+            cancelled: false,
+            timedOut: false,
+            connectTimeMs: elapsed,
+            status: latestStatus,
+            errorFa: `درخواست اتصال به ${targetLocation} (${protoArg}) شروع نشد (احتمال مسدودی یا خطای لوکیشن).`,
+          };
+        }
       }
 
-      await sleep(1200);
+      await sleep(850);
       latestStatus = await this.getStatus({ quietLog: true });
     }
 

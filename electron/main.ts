@@ -596,6 +596,27 @@ function registerIpcHandlers(): void {
       const mode = typeof arg === 'string' ? arg : arg.mode;
       const countryScope = typeof arg === 'string' ? 'all' : (arg.countryScope ?? 'all');
       const carrierId = carrierDetector.getCurrent().carrierId;
+
+      if (quickConnectInFlight) {
+        return (
+          benchmarkEngine.getCurrentProgress() ?? {
+            runId: `scan-busy-${Date.now()}`,
+            active: false,
+            cancelling: false,
+            mode,
+            countryScope,
+            carrierId,
+            currentIndex: 0,
+            total: 0,
+            phaseTextFa: 'عملیات اتصال قبلی هنوز در حال انجام است؛ چند لحظه بعد دوباره امتحان کنید.',
+            candidates: [],
+            winner: null,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+          }
+        );
+      }
+
       const progress = await benchmarkEngine.runBenchmark(carrierId, mode, countryScope);
       const status = await cliService.getStatus({ quietLog: true });
       const isConnectedAfter =
@@ -606,6 +627,8 @@ function registerIpcHandlers(): void {
           avgLatencyMs: progress.winner.avgLatencyMs,
           minLatencyMs: progress.winner.avgLatencyMs,
           maxLatencyMs: progress.winner.avgLatencyMs,
+          jitterMs: progress.winner.jitterMs ?? null,
+          throughputMbps: progress.winner.throughputMbps ?? null,
           probesPassed: progress.winner.probesPassed,
           probesTotal: progress.winner.probesTotal,
           endpointUsed: 'https://cp.cloudflare.com/generate_204',
@@ -883,6 +906,7 @@ if (!gotSingleInstanceLock) {
     cliService = new WindscribeCliService(diagnostics, storage.getSettings().cliPath);
     carrierDetector = new CarrierDetectorService(diagnostics, storage, cliService);
     benchmarkEngine = new BenchmarkEngine(diagnostics, storage, cliService);
+    carrierDetector.setPauseGuard(() => benchmarkEngine.isRunning() || quickConnectInFlight);
     appUpdater = new AppUpdaterService({
       diagnostics,
       storage,

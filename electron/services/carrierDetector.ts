@@ -369,7 +369,7 @@ export function computeNetworkAdapterFingerprint(wlan?: WindowsWlanInfo): string
 
   for (const [name, list] of Object.entries(interfaces)) {
     if (!list) continue;
-    if (VIRTUAL_ADAPTER_NOISE_REGEX.test(name)) continue;
+    if (VIRTUAL_ADAPTER_NOISE_REGEX.test(name) || THIRD_PARTY_VPN_ADAPTER_REGEX.test(name)) continue;
     for (const info of list) {
       if (info.internal) continue;
       if (info.family !== 'IPv4' && info.family !== 'IPv6') continue;
@@ -635,6 +635,7 @@ export class CarrierDetectorService {
   private manualOverrideBaseAsn = '';
   private currentResult: CarrierDetectionResult;
   private inFlightPromise: Promise<CarrierDetectionResult> | null = null;
+  private pauseGuard?: () => boolean;
 
   constructor(
     diagnostics: DiagnosticsService,
@@ -681,6 +682,10 @@ export class CarrierDetectorService {
 
   public getCurrent(): CarrierDetectionResult {
     return this.currentResult;
+  }
+
+  public setPauseGuard(guard: () => boolean): void {
+    this.pauseGuard = guard;
   }
 
   public subscribe(listener: CarrierListener): () => void {
@@ -730,8 +735,10 @@ export class CarrierDetectorService {
 
     // Watcher 1: Poll adapters + Wi-Fi SSID/BSSID every 4 seconds (catches hotspot-to-hotspot & USB switches)
     this.pollTimer = setInterval(() => {
+      if (this.pauseGuard?.()) return;
       void (async () => {
         const wlan = await this.readWindowsWlanInfo();
+        if (this.pauseGuard?.()) return;
         const nextFingerprint = computeNetworkAdapterFingerprint(wlan);
         if (nextFingerprint !== this.lastFingerprint) {
           this.lastFingerprint = nextFingerprint;
@@ -747,6 +754,7 @@ export class CarrierDetectorService {
 
           if (this.debounceTimer) clearTimeout(this.debounceTimer);
           this.debounceTimer = setTimeout(() => {
+            if (this.pauseGuard?.()) return;
             void this.detect({ force: true, reason: 'interface_change' });
           }, 2000);
         }
@@ -757,7 +765,7 @@ export class CarrierDetectorService {
     // Catches Dual-SIM switches (SIM 1 <-> SIM 2) on the exact same phone hotspot!
     this.publicIpTimer = setInterval(() => {
       void (async () => {
-        if (this.inFlightPromise) return;
+        if (this.inFlightPromise || this.pauseGuard?.()) return;
         const lastVpn = this.cli.getLastStatus();
         if (
           lastVpn &&
@@ -769,7 +777,7 @@ export class CarrierDetectorService {
         }
 
         const quick = await fetchLightweightPublicIp();
-        if (!quick || !quick.ip) return;
+        if (!quick || !quick.ip || this.pauseGuard?.()) return;
 
         if (this.lastObservedPublicIp && quick.ip !== this.lastObservedPublicIp) {
           this.diagnostics.log({

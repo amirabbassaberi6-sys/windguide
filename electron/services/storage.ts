@@ -510,10 +510,14 @@ export class AtomicJsonStorage {
       const updated: ServerHistoryRecord = {
         ...prev,
         city: input.city,
-        nickname: input.nickname || prev.nickname,
+        nickname: input.success ? input.nickname || prev.nickname : prev.nickname || input.nickname,
         country: prev.country ?? country,
-        assignedIp: input.assignedIp || prev.assignedIp,
-        seenIps: appendUniqueIp(prev.seenIps, input.assignedIp || prev.assignedIp),
+        assignedIp: input.success
+          ? input.assignedIp || prev.assignedIp
+          : prev.assignedIp || input.assignedIp || '',
+        seenIps: input.success
+          ? appendUniqueIp(prev.seenIps, input.assignedIp || prev.assignedIp)
+          : (prev.seenIps ?? appendUniqueIp([], prev.assignedIp)),
         avgLatencyMs: nextAvgLatency,
         connectTimeMs: nextConnectTime,
         successCount: prev.successCount + (input.success ? 1 : 0),

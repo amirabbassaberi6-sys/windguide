@@ -133,6 +133,9 @@ export interface TunnelProbeResult {
   avgLatencyMs: number | null;
   minLatencyMs: number | null;
   maxLatencyMs: number | null;
+  jitterMs?: number | null;
+  throughputMbps?: number | null;
+  packetLossPct?: number;
   probesPassed: number;
   probesTotal: number;
   endpointUsed: string;
@@ -206,10 +209,15 @@ export interface BenchmarkCandidateResult {
   country: Exclude<CountryFilterId, 'all' | 'top5'>;
   protocol: WindscribeProtocol;
   port: number;
+  actualProtocol?: string;
+  actualPort?: number | null;
   status: BenchmarkCandidateStatus;
   assignedIp: string;
   connectTimeMs: number | null;
   avgLatencyMs: number | null;
+  jitterMs?: number | null;
+  throughputMbps?: number | null;
+  qualityScore?: number;
   probesPassed: number;
   probesTotal: number;
   errorReason?: string;
@@ -226,6 +234,7 @@ export interface BenchmarkProgress {
   currentIndex: number;
   total: number;
   phaseTextFa: string;
+  summaryNoteFa?: string;
   candidates: BenchmarkCandidateResult[];
   winner: BenchmarkCandidateResult | null;
   startedAt: string;
