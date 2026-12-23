@@ -47,8 +47,8 @@ npm run dev
 npm run build:win
 ```
 خروجی در پوشه `release/` ساخته می‌شود و شامل هر دو فایل زیر است:
-- **فایل نصبی (NSIS Installer):** `WindGuide-1.2.4-x64-Setup.exe`
-- **نسخه پرتابل (Portable):** `WindGuide-1.2.4-x64-Portable.exe`
+- **فایل نصبی (NSIS Installer):** `WindGuide-1.2.5-x64-Setup.exe`
+- **نسخه پرتابل (Portable):** `WindGuide-1.2.5-x64-Portable.exe`
 
 </div>
 

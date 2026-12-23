@@ -59,7 +59,6 @@ const COUNTRY_TABS: Array<{ id: CountryFilterId; label: string; code?: string }>
   { id: 'nl', label: 'هلند', code: 'NL' },
   { id: 'jp', label: 'ژاپن', code: 'JP' },
   { id: 'uk', label: 'انگلیس', code: 'GB' },
-  { id: 'all', label: 'همه کشورها' },
 ];
 
 export const ServersTab: React.FC<ServersTabProps> = ({
