@@ -1,14 +1,16 @@
 import React from 'react';
 import {
   ArrowDownToLine,
+  Download,
   Minus,
   Moon,
+  Sparkles,
   Square,
   Sun,
   X,
 } from 'lucide-react';
 import { CARRIER_PRESETS } from '@shared/presets';
-import { CarrierDetectionResult, WindscribeStatus } from '@shared/types';
+import { CarrierDetectionResult, UpdaterStatus, WindscribeStatus } from '@shared/types';
 
 interface TitlebarProps {
   theme: 'dark' | 'light';
@@ -16,6 +18,8 @@ interface TitlebarProps {
   carrier: CarrierDetectionResult;
   vpnStatus: WindscribeStatus;
   benchmarkActive: boolean;
+  updater: UpdaterStatus;
+  onOpenUpdates: () => void;
   onWindowAction: (action: 'minimize' | 'maximize' | 'close' | 'tray') => void;
 }
 
@@ -25,6 +29,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   carrier,
   vpnStatus,
   benchmarkActive,
+  updater,
+  onOpenUpdates,
   onWindowAction,
 }) => {
   const isConnected =
@@ -43,6 +49,11 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     dotColor = 'bg-amber-500 animate-pulse';
     statusSummary = 'در حال اتصال...';
   }
+
+  const hasUpdateBadge =
+    updater.phase === 'available' ||
+    updater.phase === 'downloading' ||
+    updater.phase === 'downloaded';
 
   return (
     <header className="titlebar-drag h-11 shrink-0 flex items-center justify-between px-3 border-b bg-white/95 border-slate-200 dark:bg-[#080D19]/95 dark:border-[#1F2937]">
@@ -68,6 +79,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
             WindGuide
           </span>
+          <span className="font-mono-ltr text-[10px] text-slate-400 dark:text-slate-500">
+            v{updater.currentVersion}
+          </span>
         </div>
 
         <span className="h-4 w-px bg-slate-200 dark:bg-[#1F2937]" />
@@ -82,6 +96,36 @@ export const Titlebar: React.FC<TitlebarProps> = ({
 
       {/* Controls (End / Left side in RTL) */}
       <div className="titlebar-no-drag flex items-center gap-1">
+        {hasUpdateBadge && updater.updateInfo && (
+          <button
+            id="btn-titlebar-update"
+            type="button"
+            onClick={onOpenUpdates}
+            className={`h-7 px-2.5 ml-1 rounded-md inline-flex items-center gap-1.5 text-[11px] font-semibold transition-colors ${
+              updater.phase === 'downloaded'
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                : 'bg-blue-600/15 hover:bg-blue-600/25 text-blue-600 dark:text-blue-300 border border-blue-500/30'
+            }`}
+          >
+            {updater.phase === 'downloaded' ? (
+              <>
+                <Sparkles className="w-3 h-3" />
+                <span>نصب v{updater.updateInfo.version}</span>
+              </>
+            ) : updater.phase === 'downloading' ? (
+              <>
+                <Download className="w-3 h-3 animate-bounce" />
+                <span className="font-mono-ltr">{updater.downloadProgress?.percent ?? 0}%</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-3 h-3" />
+                <span>آپدیت v{updater.updateInfo.version}</span>
+              </>
+            )}
+          </button>
+        )}
+
         <button
           id="btn-toggle-theme"
           type="button"

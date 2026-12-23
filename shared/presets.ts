@@ -359,6 +359,8 @@ export function createDefaultSettings(): AppSettings {
     deepScanCount: 6,
     carrierProfiles: createDefaultCarrierProfiles(),
     checkedGuiTips: {},
+    autoCheckUpdates: true,
+    updateRepo: 'amirabbassaberi6-sys/windguide',
   };
 }
 

@@ -4,12 +4,16 @@ import {
   ArrowUp,
   CheckCircle2,
   Download,
+  ExternalLink,
   FolderOpen,
+  KeyRound,
   Loader2,
   Moon,
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
+  Sparkles,
   Sun,
   Terminal,
   Trash2,
@@ -28,11 +32,13 @@ import {
   AppSettings,
   CarrierId,
   CliTestResult,
+  UpdaterStatus,
   WindscribeProtocol,
 } from '@shared/types';
 
 interface SettingsTabProps {
   settings: AppSettings;
+  updater: UpdaterStatus;
   onUpdateSettings: (partial: Partial<AppSettings>) => Promise<void>;
   onPickCliPath: () => Promise<string | null>;
   onTestCli: (customPath?: string) => Promise<CliTestResult>;
@@ -40,10 +46,18 @@ interface SettingsTabProps {
   onExportHistory: () => Promise<void>;
   onImportHistory: () => Promise<void>;
   onResetHistory: () => Promise<void>;
+  onCheckUpdates: () => Promise<void>;
+  onDownloadUpdate: () => Promise<void>;
+  onCancelUpdateDownload: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
+  onRevealDownloadedUpdate: () => Promise<void>;
+  onSaveUpdateToken: (token: string | null) => Promise<void>;
+  onOpenExternalUrl: (url: string) => Promise<void>;
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   settings,
+  updater,
   onUpdateSettings,
   onPickCliPath,
   onTestCli,
@@ -51,10 +65,22 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onExportHistory,
   onImportHistory,
   onResetHistory,
+  onCheckUpdates,
+  onDownloadUpdate,
+  onCancelUpdateDownload,
+  onInstallUpdate,
+  onRevealDownloadedUpdate,
+  onSaveUpdateToken,
+  onOpenExternalUrl,
 }) => {
   const [cliPathDraft, setCliPathDraft] = useState(settings.cliPath);
   const [testingCli, setTestingCli] = useState(false);
   const [cliTestResult, setCliTestResult] = useState<CliTestResult | null>(null);
+
+  const [repoDraft, setRepoDraft] = useState(settings.updateRepo);
+  const [tokenDraft, setTokenDraft] = useState('');
+  const [showTokenPanel, setShowTokenPanel] = useState(false);
+  const [savingToken, setSavingToken] = useState(false);
 
   const [selectedCarrier, setSelectedCarrier] = useState<CarrierId>('hamrah_aval');
   const [newCityInput, setNewCityInput] = useState('');
@@ -189,8 +215,342 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     );
   };
 
+  const handleSaveToken = async () => {
+    setSavingToken(true);
+    try {
+      await onSaveUpdateToken(tokenDraft.trim() || null);
+      setTokenDraft('');
+    } finally {
+      setSavingToken(false);
+    }
+  };
+
+  const handleSaveRepo = async () => {
+    const clean = repoDraft.trim();
+    if (clean.includes('/')) {
+      await onUpdateSettings({ updateRepo: clean });
+    }
+  };
+
+  const installModeLabel =
+    updater.installMode === 'portable'
+      ? 'نسخه پرتابل (Portable)'
+      : updater.installMode === 'setup'
+        ? 'نسخه نصبی (NSIS Setup)'
+        : 'حالت توسعه (Dev)';
+
+  const tokenPanelVisible = showTokenPanel || Boolean(updater.needsTokenHint);
+
   return (
     <div className="space-y-4 pb-8 animate-fade-slide max-w-4xl">
+      {/* 0. In-App Update Check, Download & Install */}
+      <section className="fluent-card p-5 space-y-4 border-blue-500/25">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>بروزرسانی WindGuide از درون برنامه</span>
+            </h2>
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                نسخه فعلی:{' '}
+                <strong className="font-mono-ltr text-slate-800 dark:text-slate-200">
+                  v{updater.currentVersion}
+                </strong>
+              </span>
+              <span>•</span>
+              <span>{installModeLabel}</span>
+              {updater.checkedAt && (
+                <>
+                  <span>•</span>
+                  <span className="font-mono-ltr text-[11px]">
+                    آخرین بررسی: {new Date(updater.checkedAt).toLocaleTimeString('en-GB', { hour12: false })}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              id="btn-check-updates"
+              type="button"
+              disabled={updater.phase === 'checking' || updater.phase === 'downloading'}
+              onClick={() => void onCheckUpdates()}
+              className="fluent-btn-primary py-2 px-3.5 text-xs"
+            >
+              {updater.phase === 'checking' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>بررسی آپدیت</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowTokenPanel((v) => !v)}
+              className="fluent-btn-secondary py-2 px-3 text-xs"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>تنظیمات ریپو / توکن</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Live Update Status Card */}
+        {updater.phase === 'up_to_date' && (
+          <div className="rounded-lg border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+            <span>{updater.messageFa}</span>
+          </div>
+        )}
+
+        {updater.phase === 'error' && updater.messageFa && (
+          <div className="rounded-lg border border-rose-500/35 bg-rose-50 dark:bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-900 dark:text-rose-200 flex items-start gap-2.5">
+            <XCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+            <div className="space-y-1 leading-relaxed">
+              <p>{updater.messageFa}</p>
+            </div>
+          </div>
+        )}
+
+        {updater.updateInfo &&
+          (updater.phase === 'available' ||
+            updater.phase === 'downloading' ||
+            updater.phase === 'downloaded' ||
+            updater.phase === 'installing') && (
+            <div className="fluent-subcard p-4 space-y-3 border-blue-500/30">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="rounded-md bg-blue-600 text-white px-2 py-0.5 font-mono-ltr text-[11px] font-bold">
+                      v{updater.updateInfo.version}
+                    </span>
+                    <span className="text-xs font-bold text-slate-900 dark:text-white">
+                      {updater.updateInfo.releaseName}
+                    </span>
+                    {updater.verifiedSha256 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30 px-2 py-0.5 text-[10px] font-semibold">
+                        <ShieldCheck className="w-3 h-3" />
+                        SHA-256 تایید شد
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span className="font-mono-ltr">{updater.updateInfo.assetName}</span>
+                    {updater.updateInfo.assetSize > 0 && (
+                      <span className="font-mono-ltr">
+                        ({(updater.updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB)
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void onOpenExternalUrl(updater.updateInfo!.releaseUrl)}
+                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                    >
+                      <span>صفحه Release</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {updater.phase === 'available' && (
+                    <button
+                      id="btn-download-update"
+                      type="button"
+                      onClick={() => void onDownloadUpdate()}
+                      className="fluent-btn-primary py-2 px-4 text-xs"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>دانلود آپدیت</span>
+                    </button>
+                  )}
+
+                  {updater.phase === 'downloading' && (
+                    <button
+                      id="btn-cancel-update-download"
+                      type="button"
+                      onClick={() => void onCancelUpdateDownload()}
+                      className="rounded-lg bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-2 text-xs font-semibold transition-colors"
+                    >
+                      لغو دانلود
+                    </button>
+                  )}
+
+                  {updater.phase === 'downloaded' && (
+                    <>
+                      <button
+                        id="btn-install-update"
+                        type="button"
+                        onClick={() => void onInstallUpdate()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-semibold transition-colors"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>نصب و راه‌اندازی مجدد</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onRevealDownloadedUpdate()}
+                        className="fluent-btn-secondary py-2 px-3 text-xs"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>پوشه فایل</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {updater.updateInfo.releaseNotes && (
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line border-t border-slate-200/70 dark:border-[#1F2937] pt-2">
+                  {updater.updateInfo.releaseNotes}
+                </p>
+              )}
+
+              {updater.phase === 'downloading' && updater.downloadProgress && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-[#1F2937] overflow-hidden">
+                    <div
+                      className="h-full bg-[#2563EB] transition-all duration-150"
+                      style={{ width: `${updater.downloadProgress.percent}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between font-mono-ltr text-[11px] text-slate-600 dark:text-slate-300">
+                    <span>
+                      {(updater.downloadProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} /{' '}
+                      {(updater.downloadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB (
+                      {updater.downloadProgress.percent}%)
+                    </span>
+                    <span>
+                      {updater.downloadProgress.speedBytesPerSec >= 1024 * 1024
+                        ? `${(updater.downloadProgress.speedBytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`
+                        : `${Math.round(updater.downloadProgress.speedBytesPerSec / 1024)} KB/s`}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+        {/* Auto-check on launch switch */}
+        <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-200/80 dark:border-[#1F2937]">
+          <div>
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+              بررسی خودکار آپدیت هنگام باز شدن برنامه
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              در صورت انتشار نسخه جدید، اعلان آن در نوار بالا و داشبورد نمایش داده می‌شود
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.autoCheckUpdates}
+            onClick={() => void onUpdateSettings({ autoCheckUpdates: !settings.autoCheckUpdates })}
+            className={`relative w-11 h-6 rounded-full transition-colors ${
+              settings.autoCheckUpdates ? 'bg-[#2563EB]' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                settings.autoCheckUpdates ? 'right-0.5' : 'right-[22px]'
+              }`}
+            />
+          </button>
+        </div>
+
+        {/* Repository & Private Repo Encrypted Token Config */}
+        {tokenPanelVisible && (
+          <div className="fluent-subcard p-4 space-y-3 animate-fade-slide">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                تنظیمات ریپوزیتوری گیت‌هاب و دسترسی Private
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void onOpenExternalUrl('https://github.com/settings/personal-access-tokens/new')
+                }
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                <span>ساخت توکن Read-only در گیت‌هاب</span>
+                <ExternalLink className="w-3 h-3" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                  نام ریپوزیتوری (owner/repo)
+                </label>
+                <input
+                  type="text"
+                  value={repoDraft}
+                  onChange={(e) => setRepoDraft(e.target.value)}
+                  onBlur={() => void handleSaveRepo()}
+                  placeholder="amirabbassaberi6-sys/windguide"
+                  className="fluent-input w-full font-mono-ltr text-xs text-left"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-slate-500 dark:text-slate-400">
+                    توکن گیت‌هاب (فقط برای ریپوی خصوصی Private)
+                  </label>
+                  {updater.hasSavedToken && (
+                    <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      ذخیره شده (رمزنگاری DPAPI)
+                    </span>
+                  )}
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="password"
+                    value={tokenDraft}
+                    onChange={(e) => setTokenDraft(e.target.value)}
+                    placeholder={
+                      updater.hasSavedToken
+                        ? '•••••••••••••••• (برای تغییر وارد کنید)'
+                        : 'github_pat_... (Contents: Read-only)'
+                    }
+                    className="fluent-input flex-1 font-mono-ltr text-xs text-left"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingToken || !tokenDraft.trim()}
+                    onClick={() => void handleSaveToken()}
+                    className="fluent-btn-primary py-1.5 px-3 text-xs"
+                  >
+                    ذخیره
+                  </button>
+                  {updater.hasSavedToken && (
+                    <button
+                      type="button"
+                      disabled={savingToken}
+                      onClick={() => void onSaveUpdateToken(null)}
+                      title="حذف توکن"
+                      className="fluent-btn-secondary py-1.5 px-2.5 text-xs hover:text-rose-500"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              اگر ریپوزیتوری را روی گیت‌هاب <strong>Public</strong> کنید هیچ نیازی به توکن نیست. در
+              حالت <strong>Private</strong>، یک Fine-grained Token فقط با دسترسی{' '}
+              <code className="font-mono-ltr">Contents: Read-only</code> بسازید؛ WindGuide آن را با
+              رمزنگاری بومی ویندوز (DPAPI) ذخیره می‌کند.
+            </p>
+          </div>
+        )}
+      </section>
+
       {/* 1. Windscribe CLI Path & Health Check */}
       <section className="fluent-card p-5 space-y-3.5">
         <div>

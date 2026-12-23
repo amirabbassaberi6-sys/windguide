@@ -10,6 +10,7 @@ import type {
   ScoredRecommendation,
   ServerHistoryRecord,
   TunnelProbeResult,
+  UpdaterStatus,
   WindGuideApi,
   WindscribeProtocol,
   WindscribeStatus,
@@ -56,6 +57,14 @@ const windGuideApi: WindGuideApi = {
   importHistory: () => ipcRenderer.invoke('history:import'),
   resetHistory: () => ipcRenderer.invoke('history:reset'),
   clearLogs: () => ipcRenderer.invoke('diagnostics:clear'),
+  getUpdaterStatus: () => ipcRenderer.invoke('updater:status'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  cancelUpdateDownload: () => ipcRenderer.invoke('updater:cancel'),
+  installUpdate: () => ipcRenderer.invoke('updater:install'),
+  revealDownloadedUpdate: () => ipcRenderer.invoke('updater:reveal'),
+  setUpdateToken: (token: string | null) => ipcRenderer.invoke('updater:set-token', token),
+  openExternalUrl: (url: string) => ipcRenderer.invoke('app:open-external', url),
   windowAction: (action) => ipcRenderer.invoke('window:action', action),
 
   onCarrierUpdated: (cb: (carrier: CarrierDetectionResult) => void) =>
@@ -75,6 +84,8 @@ const windGuideApi: WindGuideApi = {
   ) => createSubscription('event:history-updated', cb),
   onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult) => void) =>
     createSubscription('event:tunnel-probe-updated', cb),
+  onUpdaterStatus: (cb: (status: UpdaterStatus) => void) =>
+    createSubscription('event:updater-status', cb),
 };
 
 contextBridge.exposeInMainWorld('windGuide', windGuideApi);

@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   Globe,
   Loader2,
   Lock,
@@ -21,6 +22,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Square,
   Star,
   ThumbsDown,
@@ -47,6 +49,7 @@ import {
   LocationsResult,
   ScoredRecommendation,
   TunnelProbeResult,
+  UpdaterStatus,
   WindscribeProtocol,
   WindscribeStatus,
 } from '@shared/types';
@@ -59,6 +62,7 @@ interface DashboardTabProps {
   benchmark: BenchmarkProgress | null;
   settings: AppSettings;
   lastTunnelProbe: TunnelProbeResult | null;
+  updater: UpdaterStatus;
   detectingCarrier: boolean;
   connectingAction: boolean;
   probingTunnel: boolean;
@@ -82,6 +86,9 @@ interface DashboardTabProps {
   onCopyText: (text: string, label: string) => void;
   onOpenSettings: () => void;
   onOpenServers: () => void;
+  onDownloadUpdate: () => void;
+  onCancelUpdateDownload: () => void;
+  onInstallUpdate: () => void;
 }
 
 function getScoreColorClasses(score: number, isProven: boolean): string {
@@ -163,6 +170,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   benchmark,
   settings,
   lastTunnelProbe,
+  updater,
   detectingCarrier,
   connectingAction,
   probingTunnel,
@@ -181,6 +189,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   onCopyText,
   onOpenSettings,
   onOpenServers,
+  onDownloadUpdate,
+  onCancelUpdateDownload,
+  onInstallUpdate,
 }) => {
   const [scanMode, setScanMode] = useState<BenchmarkMode>('quick');
   const [scanCountry, setScanCountry] = useState<CountryFilterId>('all');
@@ -245,8 +256,99 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         )
       : 0;
 
+  const showUpdateBanner =
+    updater.updateInfo &&
+    (updater.phase === 'available' ||
+      updater.phase === 'downloading' ||
+      updater.phase === 'downloaded' ||
+      updater.phase === 'installing');
+
   return (
     <div className="space-y-4 pb-6 animate-fade-slide">
+      {/* In-App Update Available / Downloading / Ready Banner */}
+      {showUpdateBanner && updater.updateInfo && (
+        <div className="rounded-xl border border-blue-500/35 bg-blue-50/90 dark:bg-[#0F1B33] px-4 py-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+              <div className="text-xs leading-relaxed text-blue-950 dark:text-blue-100">
+                <p className="font-bold">
+                  نسخه جدید WindGuide v{updater.updateInfo.version} آماده است
+                  {updater.updateInfo.assetSize > 0 && (
+                    <span className="font-mono-ltr font-normal opacity-80 mr-2">
+                      ({(updater.updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB)
+                    </span>
+                  )}
+                </p>
+                {updater.messageFa && <p className="opacity-85 mt-0.5">{updater.messageFa}</p>}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {updater.phase === 'available' && (
+                <button
+                  type="button"
+                  onClick={onDownloadUpdate}
+                  className="fluent-btn-primary py-1.5 px-3 text-xs"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>دانلود آپدیت</span>
+                </button>
+              )}
+              {updater.phase === 'downloading' && (
+                <button
+                  type="button"
+                  onClick={onCancelUpdateDownload}
+                  className="rounded-lg bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 text-xs font-medium"
+                >
+                  لغو دانلود
+                </button>
+              )}
+              {updater.phase === 'downloaded' && (
+                <button
+                  type="button"
+                  onClick={onInstallUpdate}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1.5 text-xs font-semibold transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>نصب و راه‌اندازی مجدد</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:underline px-1.5"
+              >
+                جزئیات
+              </button>
+            </div>
+          </div>
+
+          {updater.phase === 'downloading' && updater.downloadProgress && (
+            <div className="space-y-1">
+              <div className="w-full h-1.5 rounded-full bg-blue-200/80 dark:bg-[#1E293B] overflow-hidden">
+                <div
+                  className="h-full bg-[#2563EB] transition-all duration-150"
+                  style={{ width: `${updater.downloadProgress.percent}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between font-mono-ltr text-[11px] text-blue-800 dark:text-blue-300">
+                <span>
+                  {(updater.downloadProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} /{' '}
+                  {(updater.downloadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB (
+                  {updater.downloadProgress.percent}%)
+                </span>
+                <span>
+                  {updater.downloadProgress.speedBytesPerSec >= 1024 * 1024
+                    ? `${(updater.downloadProgress.speedBytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`
+                    : `${Math.round(updater.downloadProgress.speedBytesPerSec / 1024)} KB/s`}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Actionable CLI Health & Guard Alerts */}
       {!vpnStatus.cliInstalled && (
         <div className="rounded-xl border border-rose-500/35 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">

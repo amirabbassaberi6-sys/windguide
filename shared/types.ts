@@ -240,6 +240,51 @@ export interface DiagnosticLogEntry {
   detail?: string;
 }
 
+export type UpdaterPhase =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export interface AvailableUpdateInfo {
+  version: string;
+  tagName: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  assetName: string;
+  assetSize: number;
+  assetApiUrl: string;
+  assetDownloadUrl: string;
+  expectedSha256?: string;
+  isPortableAsset: boolean;
+}
+
+export interface UpdaterStatus {
+  phase: UpdaterPhase;
+  currentVersion: string;
+  installMode: 'setup' | 'portable' | 'dev';
+  repo: string;
+  hasSavedToken: boolean;
+  checkedAt?: string;
+  updateInfo: AvailableUpdateInfo | null;
+  downloadProgress?: {
+    percent: number;
+    downloadedBytes: number;
+    totalBytes: number;
+    speedBytesPerSec: number;
+  };
+  downloadedFilePath?: string;
+  verifiedSha256?: boolean;
+  messageFa?: string;
+  needsTokenHint?: boolean;
+}
+
 export interface AppSettings {
   cliPath: string;
   theme: 'dark' | 'light';
@@ -249,6 +294,8 @@ export interface AppSettings {
   deepScanCount: number;
   carrierProfiles: Record<CarrierId, CarrierCustomProfile>;
   checkedGuiTips: Record<string, boolean>;
+  autoCheckUpdates: boolean;
+  updateRepo: string;
 }
 
 export interface PersistedState {
@@ -258,6 +305,7 @@ export interface PersistedState {
   proLockedCities: string[];
   lastDetectedCarrier: CarrierDetectionResult | null;
   manualCarrierOverride: CarrierId | null;
+  encryptedGithubToken?: string;
 }
 
 export interface IpActionResult {
@@ -294,6 +342,7 @@ export interface BootstrapPayload {
   benchmark: BenchmarkProgress | null;
   logs: DiagnosticLogEntry[];
   lastTunnelProbe: TunnelProbeResult | null;
+  updater: UpdaterStatus;
 }
 
 export interface WindGuideApi {
@@ -337,6 +386,14 @@ export interface WindGuideApi {
   }>;
   resetHistory: () => Promise<ServerHistoryRecord[]>;
   clearLogs: () => Promise<void>;
+  getUpdaterStatus: () => Promise<UpdaterStatus>;
+  checkForUpdates: () => Promise<UpdaterStatus>;
+  downloadUpdate: () => Promise<UpdaterStatus>;
+  cancelUpdateDownload: () => Promise<UpdaterStatus>;
+  installUpdate: () => Promise<{ ok: boolean; messageFa: string }>;
+  revealDownloadedUpdate: () => Promise<void>;
+  setUpdateToken: (token: string | null) => Promise<UpdaterStatus>;
+  openExternalUrl: (url: string) => Promise<void>;
   windowAction: (action: 'minimize' | 'maximize' | 'close' | 'tray') => Promise<void>;
   onCarrierUpdated: (cb: (carrier: CarrierDetectionResult) => void) => () => void;
   onStatusUpdated: (cb: (status: WindscribeStatus) => void) => () => void;
@@ -350,6 +407,7 @@ export interface WindGuideApi {
     }) => void
   ) => () => void;
   onTunnelProbeUpdated: (cb: (probe: TunnelProbeResult) => void) => () => void;
+  onUpdaterStatus: (cb: (status: UpdaterStatus) => void) => () => void;
 }
 
 declare global {

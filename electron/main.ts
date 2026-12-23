@@ -1,4 +1,14 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  safeStorage,
+  shell,
+  Tray,
+} from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { CARRIER_PRESETS } from '../shared/presets';
@@ -22,12 +32,14 @@ import { BenchmarkEngine, verifyTunnelConnectivity } from './services/benchmarkE
 import { CarrierDetectorService } from './services/carrierDetector';
 import { DiagnosticsService } from './services/diagnostics';
 import { AtomicJsonStorage } from './services/storage';
+import { AppUpdaterService, TokenCipher } from './services/updater';
 import { WindscribeCliService } from './services/windscribeCli';
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let statusPollTimer: NodeJS.Timeout | null = null;
+let autoUpdateTimer: NodeJS.Timeout | null = null;
 let lastTunnelProbe: TunnelProbeResult | null = null;
 
 let storage: AtomicJsonStorage;
@@ -35,6 +47,7 @@ let diagnostics: DiagnosticsService;
 let cliService: WindscribeCliService;
 let carrierDetector: CarrierDetectorService;
 let benchmarkEngine: BenchmarkEngine;
+let appUpdater: AppUpdaterService;
 
 function sendToRenderer(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -151,6 +164,20 @@ function updateTrayDisplay(): void {
           mainWindow.focus();
         }
         updateTrayDisplay();
+      },
+    },
+    {
+      label:
+        appUpdater?.getStatus().phase === 'available' ||
+        appUpdater?.getStatus().phase === 'downloaded'
+          ? `آپدیت جدید v${appUpdater.getStatus().updateInfo?.version} آماده است!`
+          : 'بررسی آپدیت WindGuide',
+      click: () => {
+        if (mainWindow) {
+          mainWindow.show();
+          mainWindow.focus();
+        }
+        void appUpdater?.checkForUpdates();
       },
     },
     { type: 'separator' },
@@ -389,6 +416,7 @@ function registerIpcHandlers(): void {
       benchmark: benchmarkEngine.getCurrentProgress(),
       logs: diagnostics.getAll(),
       lastTunnelProbe,
+      updater: appUpdater.getStatus(),
     };
   });
 
@@ -650,6 +678,51 @@ function registerIpcHandlers(): void {
     diagnostics.clear();
   });
 
+  ipcMain.handle('updater:status', async () => {
+    return appUpdater.getStatus();
+  });
+
+  ipcMain.handle('updater:check', async () => {
+    return appUpdater.checkForUpdates();
+  });
+
+  ipcMain.handle('updater:download', async () => {
+    return appUpdater.downloadUpdate();
+  });
+
+  ipcMain.handle('updater:cancel', async () => {
+    return appUpdater.cancelDownload();
+  });
+
+  ipcMain.handle('updater:install', async () => {
+    return appUpdater.installDownloadedUpdate({
+      onQuitForInstall: () => {
+        isQuitting = true;
+        app.quit();
+      },
+      onRevealFile: (filePath) => {
+        shell.showItemInFolder(filePath);
+      },
+    });
+  });
+
+  ipcMain.handle('updater:reveal', async () => {
+    const filePath = appUpdater.getStatus().downloadedFilePath;
+    if (filePath && fs.existsSync(filePath)) {
+      shell.showItemInFolder(filePath);
+    }
+  });
+
+  ipcMain.handle('updater:set-token', async (_e, token: string | null) => {
+    return appUpdater.setToken(token);
+  });
+
+  ipcMain.handle('app:open-external', async (_e, url: string) => {
+    if (typeof url === 'string' && /^https:\/\/github\.com\//i.test(url)) {
+      await shell.openExternal(url);
+    }
+  });
+
   ipcMain.handle('window:action', async (_e, action: 'minimize' | 'maximize' | 'close' | 'tray') => {
     if (!mainWindow) return;
     switch (action) {
@@ -677,6 +750,34 @@ function registerIpcHandlers(): void {
   });
 }
 
+function createOsTokenCipher(): TokenCipher {
+  return {
+    isAvailable: () => {
+      try {
+        return safeStorage.isEncryptionAvailable();
+      } catch {
+        return false;
+      }
+    },
+    encrypt: (plain: string) => {
+      if (safeStorage.isEncryptionAvailable()) {
+        return `dpapi:${safeStorage.encryptString(plain).toString('base64')}`;
+      }
+      return `b64:${Buffer.from(plain, 'utf-8').toString('base64')}`;
+    },
+    decrypt: (encoded: string) => {
+      if (encoded.startsWith('dpapi:')) {
+        const raw = Buffer.from(encoded.slice(6), 'base64');
+        return safeStorage.decryptString(raw);
+      }
+      if (encoded.startsWith('b64:')) {
+        return Buffer.from(encoded.slice(4), 'base64').toString('utf-8');
+      }
+      return '';
+    },
+  };
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -697,6 +798,15 @@ if (!gotSingleInstanceLock) {
     cliService = new WindscribeCliService(diagnostics, storage.getSettings().cliPath);
     carrierDetector = new CarrierDetectorService(diagnostics, storage, cliService);
     benchmarkEngine = new BenchmarkEngine(diagnostics, storage, cliService);
+    appUpdater = new AppUpdaterService({
+      diagnostics,
+      storage,
+      cipher: createOsTokenCipher(),
+      userDataDir: app.getPath('userData'),
+      currentVersion: app.getVersion(),
+      isPackaged: app.isPackaged,
+      portableExePath: process.env.PORTABLE_EXECUTABLE_FILE,
+    });
 
     diagnostics.subscribe((entry) => {
       sendToRenderer('event:log-appended', entry);
@@ -717,10 +827,15 @@ if (!gotSingleInstanceLock) {
       broadcastHistoryAndRecommendation();
     });
 
+    appUpdater.subscribe((updaterStatus) => {
+      sendToRenderer('event:updater-status', updaterStatus);
+      updateTrayDisplay();
+    });
+
     diagnostics.log({
       source: 'system',
       level: 'info',
-      title: 'WindGuide راه‌اندازی شد',
+      title: `WindGuide v${app.getVersion()} راه‌اندازی شد`,
       detail: `مسیر ذخیره داده: ${storage.getFilePath()}`,
     });
 
@@ -729,6 +844,13 @@ if (!gotSingleInstanceLock) {
     createSystemTray();
     carrierDetector.startNetworkWatcher();
     startStatusPolling();
+
+    // Optional quiet background check for updates 5 seconds after launch
+    if (storage.getSettings().autoCheckUpdates) {
+      autoUpdateTimer = setTimeout(() => {
+        void appUpdater.checkForUpdates();
+      }, 5000);
+    }
   });
 
   app.on('before-quit', () => {
@@ -737,6 +859,10 @@ if (!gotSingleInstanceLock) {
     if (statusPollTimer) {
       clearInterval(statusPollTimer);
       statusPollTimer = null;
+    }
+    if (autoUpdateTimer) {
+      clearTimeout(autoUpdateTimer);
+      autoUpdateTimer = null;
     }
   });
 

@@ -21,6 +21,7 @@ import {
   ScoredRecommendation,
   ServerHistoryRecord,
   TunnelProbeResult,
+  UpdaterStatus,
   WindscribeProtocol,
   WindscribeStatus,
 } from '@shared/types';
@@ -81,6 +82,15 @@ const INITIAL_LOCATIONS: LocationsResult = {
   fetchedAt: '',
 };
 
+const INITIAL_UPDATER: UpdaterStatus = {
+  phase: 'idle',
+  currentVersion: '1.2.0',
+  installMode: 'setup',
+  repo: 'amirabbassaberi6-sys/windguide',
+  hasSavedToken: false,
+  updateInfo: null,
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [bootstrapping, setBootstrapping] = useState(true);
@@ -98,6 +108,7 @@ export default function App() {
   const [benchmark, setBenchmark] = useState<BenchmarkProgress | null>(null);
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
   const [lastTunnelProbe, setLastTunnelProbe] = useState<TunnelProbeResult | null>(null);
+  const [updater, setUpdater] = useState<UpdaterStatus>(INITIAL_UPDATER);
 
   const [detectingCarrier, setDetectingCarrier] = useState(false);
   const [refreshingLocations, setRefreshingLocations] = useState(false);
@@ -161,6 +172,9 @@ export default function App() {
       }),
       window.windGuide.onTunnelProbeUpdated((probe) => {
         if (mounted) setLastTunnelProbe(probe);
+      }),
+      window.windGuide.onUpdaterStatus((nextUpdater) => {
+        if (mounted) setUpdater(nextUpdater);
       })
     );
 
@@ -178,6 +192,7 @@ export default function App() {
         setBenchmark(data.benchmark);
         setLogs(data.logs);
         setLastTunnelProbe(data.lastTunnelProbe);
+        setUpdater(data.updater);
       })
       .catch((err) => {
         if (mounted) {
@@ -474,17 +489,82 @@ export default function App() {
     setLogs([]);
   }, []);
 
+  const handleCheckUpdates = useCallback(async () => {
+    if (!window.windGuide) return;
+    const next = await window.windGuide.checkForUpdates();
+    setUpdater(next);
+    if (next.phase === 'up_to_date') {
+      pushToast('success', next.messageFa || 'برنامه به‌روز است.');
+    } else if (next.phase === 'available' && next.updateInfo) {
+      pushToast('info', `نسخه جدید v${next.updateInfo.version} یافت شد و آماده دانلود است.`);
+    } else if (next.phase === 'downloaded' && next.updateInfo) {
+      pushToast('success', `نسخه v${next.updateInfo.version} دانلود شده و آماده نصب است.`);
+    } else if (next.phase === 'error' && next.messageFa) {
+      pushToast('warn', next.messageFa);
+    }
+  }, [pushToast]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    if (!window.windGuide) return;
+    const next = await window.windGuide.downloadUpdate();
+    setUpdater(next);
+    if (next.phase === 'downloaded') {
+      pushToast('success', next.messageFa || 'دانلود آپدیت تکمیل شد و آماده نصب است.');
+    } else if (next.phase === 'error' && next.messageFa) {
+      pushToast('error', next.messageFa);
+    }
+  }, [pushToast]);
+
+  const handleCancelUpdateDownload = useCallback(async () => {
+    if (!window.windGuide) return;
+    const next = await window.windGuide.cancelUpdateDownload();
+    setUpdater(next);
+    pushToast('info', 'دانلود آپدیت متوقف شد.');
+  }, [pushToast]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!window.windGuide) return;
+    const res = await window.windGuide.installUpdate();
+    pushToast(res.ok ? 'success' : 'error', res.messageFa);
+  }, [pushToast]);
+
+  const handleRevealDownloadedUpdate = useCallback(async () => {
+    if (!window.windGuide) return;
+    await window.windGuide.revealDownloadedUpdate();
+  }, []);
+
+  const handleSaveUpdateToken = useCallback(
+    async (token: string | null) => {
+      if (!window.windGuide) return;
+      const next = await window.windGuide.setUpdateToken(token);
+      setUpdater(next);
+      pushToast(token ? 'success' : 'info', next.messageFa || 'تنظیمات توکن بروزرسانی شد.');
+    },
+    [pushToast]
+  );
+
+  const handleOpenExternalUrl = useCallback(async (url: string) => {
+    if (!window.windGuide) return;
+    await window.windGuide.openExternalUrl(url);
+  }, []);
+
   const navItems: Array<{
     id: NavTab;
     label: string;
     icon: React.FC<{ className?: string }>;
     badge?: number;
+    dot?: boolean;
   }> = [
     { id: 'dashboard', label: 'داشبورد هوشمند', icon: LayoutDashboard },
     { id: 'servers', label: 'سرورها و آی‌پی‌ها', icon: Globe, badge: locations.locations.length },
     { id: 'rankings', label: 'رتبه‌بندی و تاریخچه', icon: BarChart3, badge: history.length },
     { id: 'diagnostics', label: 'لاگ زنده', icon: Terminal, badge: logs.length },
-    { id: 'settings', label: 'تنظیمات', icon: Settings },
+    {
+      id: 'settings',
+      label: 'تنظیمات',
+      icon: Settings,
+      dot: updater.phase === 'available' || updater.phase === 'downloaded',
+    },
   ];
 
   return (
@@ -495,6 +575,8 @@ export default function App() {
         carrier={carrier}
         vpnStatus={vpnStatus}
         benchmarkActive={Boolean(benchmark?.active)}
+        updater={updater}
+        onOpenUpdates={() => setActiveTab('settings')}
         onWindowAction={(action) => void window.windGuide?.windowAction(action)}
       />
 
@@ -521,6 +603,9 @@ export default function App() {
               >
                 <Icon className="w-4 h-4" />
                 <span>{item.label}</span>
+                {item.dot && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400" title="آپدیت جدید موجود است" />
+                )}
                 {typeof item.badge === 'number' && item.badge > 0 && (
                   <span
                     className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono-ltr ${
@@ -568,6 +653,7 @@ export default function App() {
                   benchmark={benchmark}
                   settings={settings}
                   lastTunnelProbe={lastTunnelProbe}
+                  updater={updater}
                   detectingCarrier={detectingCarrier}
                   connectingAction={connectingAction}
                   probingTunnel={probingTunnel}
@@ -586,6 +672,9 @@ export default function App() {
                   onCopyText={handleCopyText}
                   onOpenSettings={() => setActiveTab('settings')}
                   onOpenServers={() => setActiveTab('servers')}
+                  onDownloadUpdate={() => void handleDownloadUpdate()}
+                  onCancelUpdateDownload={() => void handleCancelUpdateDownload()}
+                  onInstallUpdate={() => void handleInstallUpdate()}
                 />
               )}
 
@@ -630,6 +719,7 @@ export default function App() {
               {activeTab === 'settings' && (
                 <SettingsTab
                   settings={settings}
+                  updater={updater}
                   onUpdateSettings={handleUpdateSettings}
                   onPickCliPath={() => window.windGuide.pickCliPath()}
                   onTestCli={(p) => window.windGuide.testCliConnection(p)}
@@ -637,6 +727,13 @@ export default function App() {
                   onExportHistory={handleExportHistory}
                   onImportHistory={handleImportHistory}
                   onResetHistory={handleResetHistory}
+                  onCheckUpdates={handleCheckUpdates}
+                  onDownloadUpdate={handleDownloadUpdate}
+                  onCancelUpdateDownload={handleCancelUpdateDownload}
+                  onInstallUpdate={handleInstallUpdate}
+                  onRevealDownloadedUpdate={handleRevealDownloadedUpdate}
+                  onSaveUpdateToken={handleSaveUpdateToken}
+                  onOpenExternalUrl={handleOpenExternalUrl}
                 />
               )}
             </>

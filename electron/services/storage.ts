@@ -85,6 +85,12 @@ function mergeSettings(raw?: Partial<AppSettings>, migrateFromV1 = false): AppSe
     carrierProfiles: mergedProfiles,
     checkedGuiTips:
       raw.checkedGuiTips && typeof raw.checkedGuiTips === 'object' ? { ...raw.checkedGuiTips } : {},
+    autoCheckUpdates:
+      typeof raw.autoCheckUpdates === 'boolean' ? raw.autoCheckUpdates : defaults.autoCheckUpdates,
+    updateRepo:
+      typeof raw.updateRepo === 'string' && raw.updateRepo.trim().includes('/')
+        ? raw.updateRepo.trim()
+        : defaults.updateRepo,
   };
 }
 
@@ -141,6 +147,8 @@ export class AtomicJsonStorage {
           : [],
         lastDetectedCarrier: parsed.lastDetectedCarrier ?? null,
         manualCarrierOverride: parsed.manualCarrierOverride ?? null,
+        encryptedGithubToken:
+          typeof parsed.encryptedGithubToken === 'string' ? parsed.encryptedGithubToken : undefined,
       };
 
       if (isV1Upgrade) {
@@ -177,6 +185,15 @@ export class AtomicJsonStorage {
 
   public getProLockedCities(): string[] {
     return this.state.proLockedCities;
+  }
+
+  public getEncryptedGithubToken(): string | undefined {
+    return this.state.encryptedGithubToken;
+  }
+
+  public async setEncryptedGithubToken(encoded: string | undefined): Promise<void> {
+    this.state.encryptedGithubToken = encoded || undefined;
+    await this.persist();
   }
 
   public async updateSettings(partial: Partial<AppSettings>): Promise<AppSettings> {
